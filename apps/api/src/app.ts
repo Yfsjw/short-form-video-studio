@@ -17,7 +17,7 @@ import { createTranscriptionEngine } from './engines.js';
 import { FaceClipFramer, type ClipFramer } from './face-track.js';
 import { ToolchainMonitor, checkToolchain, type ToolchainReport } from './toolchain.js';
 import { limitWords, refuseIfFull, refuseIfTooLong, type AdmissionRules, type Refusal, type ServerBusy } from './admission.js';
-import { longestListenable, type MeasuredSpeeds } from './estimate.js';
+import { longestListenable, type MeasuredSpeeds, type WorkDefaults } from './estimate.js';
 import { forecastFor, loadOf, placeFreesIn, type Forecast, type ForecastSources } from './forecast.js';
 import { describeBasis, SpeedBook, type KnownSpeeds } from './speeds.js';
 import { automaticThreads, describeThreads, readMachineLimits, type MachineLimits } from './machine.js';
@@ -215,7 +215,9 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   let requestsInFlight = 0;
   // How long a video takes, which is what the estimates and the early refusals are worked out from: learned from the videos this server finished lately, and until it has
   // finished enough of them, from what the start-up check measured (see speeds.ts). Plain sums over measured times: nothing here is a model, and nothing changes how a video is processed.
-  const speedBook = new SpeedBook(() => db.listRecentRuns(SPEED_SAMPLE_JOBS, new Date(Date.now() - SPEED_SAMPLE_DAYS * 86_400_000).toISOString()), { onError: (error) => logger.warn({ err: error }, 'Could not read the finished videos to learn how fast this server is') });
+  // What a video is given when the person chooses nothing (how many clips, and between what lengths): what the work of a video is worked out from, and what the lengths the finished videos' clips really came out at are measured against.
+  const workDefaults: WorkDefaults = { clipCount: config.CLIP_MAX_CANDIDATES, clipSeconds: { min: config.HIGHLIGHT_MIN_DURATION_SECONDS, max: config.HIGHLIGHT_MAX_DURATION_SECONDS } };
+  const speedBook = new SpeedBook(() => db.listRecentRuns(SPEED_SAMPLE_JOBS, new Date(Date.now() - SPEED_SAMPLE_DAYS * 86_400_000).toISOString()), { defaults: workDefaults, onError: (error) => logger.warn({ err: error }, 'Could not read the finished videos to learn how fast this server is') });
   const knownSpeeds = overrides.speeds ?? (() => speedBook.current());
   // What is turned away at the door. A video is turned away for its length only when the engine that listens to it is stopped at a time limit (whisper.cpp is; a hosted service is not).
   const admissionRules: AdmissionRules = { queueLimit: config.JOB_QUEUE_LIMIT || undefined, listeningLimitSeconds: config.TRANSCRIPTION_ENGINE === 'whisper_cpp' ? config.TRANSCRIPTION_TIMEOUT_MS / 1000 : undefined };
@@ -223,8 +225,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
     ? 'Any number of videos may wait for their turn (JOB_QUEUE_LIMIT is 0)'
     : `At most ${admissionRules.queueLimit} videos may wait for their turn; a video that arrives when that many already wait is turned away at once (JOB_QUEUE_LIMIT)`);
   const forecastSources: ForecastSources = {
-    queue: () => pipeline.queueView(), runState: (jobId) => pipeline.runState(jobId), jobs: (ids) => db.getJobs(ids), speeds: knownSpeeds,
-    defaults: { clipCount: config.CLIP_MAX_CANDIDATES, clipSeconds: { min: config.HIGHLIGHT_MIN_DURATION_SECONDS, max: config.HIGHLIGHT_MAX_DURATION_SECONDS } },
+    queue: () => pipeline.queueView(), runState: (jobId) => pipeline.runState(jobId), jobs: (ids) => db.getJobs(ids), speeds: knownSpeeds, defaults: workDefaults,
   };
   /** The check of the video tools tells what it measured: how fast this server makes a clip (the speed of listening is learned from finished videos only: see speeds.ts). */
   const noteMeasuredSpeeds = (speeds: MeasuredSpeeds) => {

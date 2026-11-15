@@ -2139,6 +2139,75 @@ test('once the server has finished videos of its own the estimates and the longe
   } finally { release(); await first?.stop(); await second?.stop(); await third?.stop(); await dropSchema(schema); }
 });
 
+/** Storage that holds the clips it is given (not the video itself) for as long as `gate` is closed: a server that is busy making clips for as long as a test needs it to be. */
+class HoldingClips extends MemoryStorage {
+  gate: Promise<void> = Promise.resolve();
+  override async upload(localPath: string, key: string) { if (!key.startsWith('sources/')) await this.gate; return super.upload(localPath, key); }
+}
+
+test('a server that has not learned how long listening takes still tells how long a video that is making its clips has left, and when the one behind it starts, and the upload page says so too; each says what it rests on', needsFfmpeg, async () => {
+  const schema = schemaName('clipsonly');
+  let release!: () => void; const storage = new HoldingClips(); storage.gate = new Promise<void>((resolve) => { release = resolve; });
+  const server = await start({ schema, storage, extra: { speeds: async () => knownSpeeds({ render: 3.4 }) } });   // only the speed of making a clip is known
+  const bytes = await readFile(sampleVideo);
+  const basis = 'how long this server took to make the clips of its last 7 videos';
+  const seconds = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 14;   // 13.6 s of clip at most, in whole seconds
+  try {
+    const first = (await (await upload(server.base, '/api/jobs', bytes)).json() as { job: { id: string } }).job.id;
+    await eventually('the first video to be making its clips', () => server.studio.pipeline.runState(first)?.stage, (stage) => stage === 'extracting_clips');
+    // Nobody waits yet: a video uploaded now starts when this one is done.
+    const queue = await (await fetch(`${server.base}/api/queue`)).json() as Record<string, unknown>;
+    assert.deepEqual(Object.keys(queue).sort(), ['basis', 'full', 'newVideoStartsInSeconds', 'places', 'queueLimit', 'running', 'waiting'], 'no longest video is told: how long listening takes is not known');
+    assert.ok(seconds(queue.newVideoStartsInSeconds), `${String(queue.newVideoStartsInSeconds)}`); assert.equal(queue.basis, basis);
+    assert.match(await (await fetch(`${server.base}/test-upload`)).text(), /A video uploaded now should start in less than a minute\.[\s\S]*An estimate based on how long this server took to make the clips of its last 7 videos\. It can be off by a good margin\./);
+    const working = (await jobView(server.base, first)).estimate;
+    assert.deepEqual(Object.keys(working ?? {}).sort(), ['basis', 'finishesInSeconds']); assert.ok(seconds(working?.finishesInSeconds), `${String(working?.finishesInSeconds)}`); assert.equal(working?.basis, basis);
+    assert.match(await (await fetch(`${server.base}/jobs/${first}`)).text(), /Time left: less than a minute\.[\s\S]*An estimate based on how long this server took to make the clips of its last 7 videos\. It can be off by a good margin\./);
+
+    const second = (await (await upload(server.base, '/api/jobs', bytes)).json() as { job: { id: string } }).job.id;
+    await eventually('the second video to wait', () => server.studio.pipeline.queueView().waiting.length, (waiting) => waiting === 1);
+    const waiting = (await jobView(server.base, second)).estimate;
+    assert.deepEqual(waiting?.ahead, { running: 1, waiting: 0 }); assert.ok(seconds(waiting?.startsInSeconds), `${String(waiting?.startsInSeconds)}`); assert.equal(waiting?.basis, basis);
+    assert.equal(waiting && 'finishesInSeconds' in waiting, false, 'when it ends is not told: how long its own listening takes is not known');
+    const page = await (await fetch(`${server.base}/jobs/${second}`)).text();
+    assert.match(page, /In front of yours: 1 video being worked on\.<\/div><div style="margin-top:8px">It should start in less than a minute\.<\/div>/); assert.doesNotMatch(page, /be done in/);
+    const busy = await (await fetch(`${server.base}/api/queue`)).json() as Record<string, unknown>;
+    assert.equal('newVideoStartsInSeconds' in busy, false, 'with a video waiting, how long the one in front of a new video takes is not known'); assert.equal('basis' in busy, false);
+    release();
+    for (const id of [first, second]) assert.equal((await waitForJob(server.base, id)).job.status, 'completed'); await untilSettled(server);
+  } finally { release(); await server.stop(); await dropSchema(schema); }
+});
+
+test('the clips of a video are counted as long as the finished videos showed they come out for the length allowed, and the time that is told follows', needsFfmpeg, async () => {
+  const schema = schemaName('clipshare');
+  let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; });
+  const heldTalk: TranscriptionEngine = { transcribe: async (audioPath, workDir) => { await gate; return talk.transcribe(audioPath, workDir); } };
+  let seeder: RunningServer | undefined; let server: RunningServer | undefined;
+  try {
+    seeder = await start({ schema, framer: null });
+    // Three videos of ten minutes that finished as a real server leaves them: 12 s to take the sound out, 2040 s to listen (3.4 for each second of the 20 windows), and one clip of 5.2 s that took 3.4 times as long
+    // to make. This server allows clips of 2 to 6 s, so the clips lay four fifths of the way from the shortest to the longest.
+    for (let index = 0; index < 3; index += 1) {
+      const id = randomUUID(); const clipId = randomUUID(); const stamp = new Date().toISOString();
+      await seeder.studio.db.createJob({ id, originalFilename: 'long.mp4', storedFilename: `${id}.mp4`, mimeType: 'video/mp4', sizeBytes: 1, status: 'queued', stage: 'queued', errorMessage: null, durationSeconds: 600, width: 320, height: 240, createdAt: stamp, updatedAt: stamp });
+      await seeder.studio.db.updateJob(id, { status: 'completed', stage: 'clip_extraction_complete', progress: 100, stageTimings: { extracting_audio: 12_000, transcribing: 2_040_000, extracting_clips: 17_680 } });
+      await seeder.studio.db.createClip({ id: clipId, jobId: id, candidateId: 'c', startSeconds: 0, endSeconds: 5.2, durationSeconds: 5.2, outputPath: `${id}/${clipId}.mp4`, outputFilename: `${clipId}.mp4`, status: 'completed', errorMessage: null, captionPath: null, createdAt: stamp, updatedAt: stamp, title: 'A clip', score: null, reasons: [], framing: null });
+    }
+    await seeder.stop();
+
+    server = await start({ schema, transcriber: heldTalk, framer: null });
+    const id = (await (await upload(server.base, '/api/jobs', await readFile(sampleVideo))).json() as { job: { id: string } }).job.id;   // 8 s: one window of 30 s, and one clip
+    await eventually('the video to be listened to', () => server!.studio.pipeline.runState(id)?.stage, (stage) => stage === 'transcribing');
+    const estimate = (await jobView(server.base, id)).estimate;
+    assert.equal(estimate?.basis, 'how long this server took for its last 3 videos');
+    // 0.16 s to take the sound out, 102 s to listen (3.4 for the one window of 30 s), and 17.68 s to make a clip of 5.2 s: 119.84 s, a little less for what has been done. A clip taken as the middle of 2 to 6 s (4 s)
+    // would have made it 115.76 s.
+    assert.ok(estimate?.finishesInSeconds !== undefined && estimate.finishesInSeconds >= 117 && estimate.finishesInSeconds <= 120, `the clip is counted as long as the clips of the three videos were (${String(estimate?.finishesInSeconds)} s)`);
+    release();
+    assert.equal((await waitForJob(server.base, id)).job.status, 'completed'); await untilSettled(server);
+  } finally { release(); await seeder?.stop(); await server?.stop(); await dropSchema(schema); }
+});
+
 test('a video from a YouTube address is looked at like an upload: its length is kept, a video that is too long is thrown away after it was downloaded, and a full server says so before it downloads anything', needsFfmpeg, async () => {
   const sample = await readFile(sampleVideo); const long = await twoMinuteVideo();
   let served = sample; const hits = { cobalt: 0, media: 0 };

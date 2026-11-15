@@ -686,8 +686,12 @@ JavaScript is involved: the pages refresh as before.
 **Where the figures come from.** For one video: the time to listen to it plus the time to make its clips (plus taking the sound out, which is learned
 too and otherwise taken as nothing). *Listening* is counted in the windows whisper.cpp works in: it always looks at 30 seconds at a time, so a video of
 8 seconds is one window, one of 45 seconds is two, and a tail shorter than a second is not listened to. The speed of listening is the seconds spent for each
-second of window. *Making clips* is the speed of making a clip times the length of the clips to be made: the middle of the length range
-(`HIGHLIGHT_MIN_DURATION_SECONDS`/`HIGHLIGHT_MAX_DURATION_SECONDS`) for each of `CLIP_MAX_CANDIDATES` clips, fewer when the video is too short for that many. A
+second of window. *Making clips* is the speed of making a clip times the length of the clips to be made, for each of `CLIP_MAX_CANDIDATES` clips (or the number asked
+for), fewer when the video is too short for that many. How long a clip is stands somewhere between the shortest and the longest length allowed for the length that was chosen
+(`HIGHLIGHT_MIN_DURATION_SECONDS`/`HIGHLIGHT_MAX_DURATION_SECONDS` for `auto`): at the middle until the finished videos show better, and then where their clips lay, which is the
+median, over the last (up to) 10 videos, of how far from the shortest length the average clip of a video was, as a share of that range. Only a video that told how many clips it made
+and which length was chosen counts, only one at least twice as long as the longest clip allowed (a shorter one cuts the clips short, which says nothing about what the server
+chooses), and only when at least 3 show it. A
 video that is being worked on is told stage by stage (what is left of the stage it is in, and the stages after it); once a stage is 2% done and has run for
 30 seconds, its own pace is used instead of the average. A video that waits starts when a place for the heavy stages frees up, in line, each place going to the
 next video in turn, so its time is what is left of the videos being worked on plus the whole time of each video in front of it (their lengths are those seen when
@@ -699,11 +703,23 @@ that followed a face says nothing about making clips (following a face takes lon
 else.** The start-up check does measure listening, on an 11-second recording, but that is one window of 30 seconds to whisper.cpp, so it says what one window
 costs for a little speech and not what a long video costs; the two can be far apart (per second of the recording it looks about three times what it is per second of
 a long video if every window costs the same, and about the same if the cost grows with how much is said; which holds on the free instance is not known). So until
-three videos of 30 seconds or more have been finished by this server (and again after 30 days without any), **no time that depends on listening is told and no video
-is turned away for its length**: the pages say where a video is in line, and nothing else. The speed of making a clip has a stand-in until it is learned: what the
+three videos of 30 seconds or more have been finished by this server (and again after 30 days without any), **no video is turned away for its length, and no time is told for a
+video that has not been listened to far enough yet or for a video that waits and has to be listened to** (what a video that is being worked on can be told then is in the next
+paragraph): the pages say where a video is in line. The speed of making a clip has a stand-in until it is learned: what the
 start-up check measured on its three-second test clip (FFmpeg's time grows with the length of the clip, so a few seconds do say something); the log says it once,
 "The start-up check measured how fast this server makes a clip: …". `basis` says which it is: "how long this server took for its last 7 videos", plus "(and, for making
 the clips, on a test it made when it started)" when the second is the stand-in.
+
+**Before the server has learned how long listening takes** a video that is being worked on can still be told how long is left, in two cases, and each says what it rests on.
+*A video that is being listened to* tells it by how far it has got: whisper.cpp says how far through the speech it is, so once the video is 5% of the way and has been listened to for
+30 seconds, what is left of the listening is the time spent so far times what remains over what is done, and the time to make its clips (the speed of making a clip, which has its stand-in)
+is added. That is a poorer guide than a speed learned from finished videos: the progress comes in steps of a sixtieth of the stage, a few percent can be a window or two of 30 seconds, and
+loading the model counts as time spent, so early on it can be far off and it gets better as the listening goes on (this is why 5% is asked for here, and 2% when a learned speed stands beside it).
+*A video whose listening is over* (its transcript is being reused, its highlights are being found, or it is making its clips) only has clips left, and needs the speed of making a clip and
+nothing else. The small print says "An estimate based on how fast the listening is going right now, and a test this server made when it started, of how long a clip takes." for the first and
+"An estimate based on a test this server made when it started, of how long a clip takes." for the second (or "how long this server took to make the clips of its last 3 videos" once the clips of
+three finished videos show it). A video that waits behind such a one is told when it starts, but not when it ends (how long its own listening takes is not known); a video that waits behind another
+that waits, or whose own listening has not got far enough, is told nothing about time; and a server in this state still turns no video away for its length.
 
 **What is turned away.**
 
@@ -734,12 +750,28 @@ keeps the upload, and so on) were tried one by one, and the tests caught 120. Ei
 each keep a measurement out of the speed of listening, which the tests do catch when both are removed; a guard that the next line makes again; the escaping of lines that hold only numbers and fixed
 words).
 
+**What was seen on the live service, and what was done about it.** One real video was finished there on 14 November 2026 (7 minutes, two clips; its speech was already known from an earlier run, so
+nothing was listened to). It took 6 min 17 s, of which making the two clips took 367 s for about 104 s of clips: 3.53 s for each second of clip, where the start-up check had measured about 3.5 (read from
+Render's logs). The clips came out at 54 s and 50 s, longer than the 40 s that the middle of the range stands for, so the part of an estimate that is spent on clips would have been about a quarter short. That, and
+the two cases where a server that has not learned how long listening takes could tell nothing (a video that is making its clips, and a video that is being listened to), are what this change is about. One video is one
+sample, and it says nothing about how long listening takes.
+
+**What has been shown of this change.** On a development machine, not on the live service yet: 661 tests pass in all (635 before this): the share of the range, learning it from finished videos (the median,
+holding it between 0 and 1, which videos count and which do not, how many are needed), the time left of a video that is being listened to without a learned speed (from 5% and 30 seconds; from 2% when a speed
+is learned; never without the speed of making a clip), that of a video that is making its clips, what each of them rests on in words, a query against a real database for how many clips and which length a finished
+video had, and two end-to-end tests with real FFmpeg and a database (a server that knows only the speed of making a clip tells how long a video that is making its clips has left, when the one behind it starts, and
+what the upload page says; a server with three finished videos of its own counts the clips of a new video as long as theirs were, which changes the time told by about four seconds in that test). 55 deliberate small
+breakages of this code were tried one by one and the tests caught 54; the one they did not catch (a job without a time being counted among the kinds a start time rests on) changes nothing anyone could see, because
+when any job that is being worked on has no time, no start time is told at all, and those kinds are only used to say what a start time rests on.
+
 **Limits.** All of it is an estimate, and a rough one. Nothing is told or refused for listening until three videos have been finished (so, on a new server, not before then), and
-the first minutes after a start are taken by the start-up check, which holds a place. The speed of making a clip ignores the `quality` chosen, and the clips' length is the middle of the
-range, not what the highlights will turn out to be. A video that is still getting ready for its turn (being copied to storage) counts for the limit but is not in the line yet, so while one
+the first minutes after a start are taken by the start-up check, which holds a place. The speed of making a clip ignores the `quality` chosen, and how long the clips will be is where the clips of the earlier videos lay in the range (the middle
+until three videos show it), not what the highlights of this video will turn out to be; the number of clips is taken as asked for, although a video with little to say may give fewer (its time is then told too
+long). A video whose speech was heard before is told as if it were going to be listened to again, until it reaches the stage where its transcript is reused, and a video that waits is told so until it has started: so it
+is told too long, not too short, and the time drops once the transcript is reused. That cannot be known earlier: the transcript is looked up by a fingerprint of the sound, which exists only once the sound has been taken out. A video that is still getting ready for its turn (being copied to storage) counts for the limit but is not in the line yet, so while one
 is, no start time is told. The limit on waiting videos is checked when a video arrives and the job is made a moment later, so videos that arrive at the very same moment can pass it by a
-few. The estimate of a waiting video uses the length seen when it was accepted. Nothing has been seen on the live service yet: how good the figures are there, and how fast whisper.cpp
-really goes on a long video there, will show once it has finished a few.
+few. The estimate of a waiting video uses the length seen when it was accepted. One real video has been seen on the live service so far, not enough to say how good the figures are there: how fast whisper.cpp really goes
+on a long video there, and how long the highlights make the clips on average, will show once it has finished a few.
 
 ### The access code (optional)
 

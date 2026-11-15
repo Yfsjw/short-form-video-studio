@@ -161,3 +161,98 @@ test('it is not said when the line moves if a video that works has a length that
   const unknownSpeed = sourcesFor({ running: ['r1'] }, [job('r1', { status: 'processing', stage: 'transcribing' })], { r1: halfWayListening }, { speeds: { speeds: {}, sources: {} } });
   assert.equal(await placeFreesIn(unknownSpeed.sources), undefined);
 });
+
+// ---- Before the server has learned how long listening takes ----
+
+/** A server that has only measured, when it started, how long making a clip takes (3.4 s for each second of clip, as the live one did): it has not learned a speed of listening. */
+const startUpOnly: KnownSpeeds = { speeds: { extractAudio: 0.02, render: 3.4 }, sources: { extractAudio: { kind: 'measured' }, render: { kind: 'measured' } } };
+const CLIPS_BASIS = 'a test this server made when it started, of how long a clip takes';
+const PACE_BASIS = `how fast the listening is going right now, and ${CLIPS_BASIS}`;
+const makingClips: Running = { stage: 'extracting_clips', stageSeconds: 0, percent: 72 };
+const running = (id: string, stage = 'transcribing') => job(id, { status: 'processing', stage });
+
+test('without a speed of listening, a video that is being listened to tells how long is left from its own pace, once that says something, and says that this is what it rests on', async () => {
+  const { sources } = sourcesFor({ running: ['r1'] }, [], { r1: halfWayListening }, { speeds: startUpOnly });
+  const forecast = await forecastFor(running('r1'), sources);
+  assert.deepEqual(Object.keys(forecast ?? {}).sort(), ['basis', 'finishesInSeconds']);
+  near(forecast?.finishesInSeconds, LEFT_HALF_WAY); assert.equal(forecast?.basis, PACE_BASIS);
+  // It has not got far enough (3.3% of the way), or has not run for long enough (20 s): nothing is told, and nothing is said about what it rests on.
+  for (const state of [{ stage: 'transcribing', stageSeconds: 100, percent: 12 }, { stage: 'transcribing', stageSeconds: 20, percent: 40 }, { stage: 'transcribing', stageSeconds: 0, percent: 10 }]) {
+    assert.deepEqual(await forecastFor(running('r1'), sourcesFor({ running: ['r1'] }, [], { r1: state }, { speeds: startUpOnly }).sources), {}, JSON.stringify(state));
+  }
+});
+
+test('without a speed of listening, a video whose listening is over tells how long its clips take, and that is all it rests on', async () => {
+  for (const [stage, state] of [['reusing_transcript', { stage: 'reusing_transcript', stageSeconds: 1, percent: 10 }], ['detecting_highlights', { stage: 'detecting_highlights', stageSeconds: 1, percent: 70 }], ['extracting_clips', makingClips]] as const) {
+    const forecast = await forecastFor(running('r1', stage), sourcesFor({ running: ['r1'] }, [], { r1: state }, { speeds: startUpOnly }).sources);
+    near(forecast?.finishesInSeconds, RENDER, stage); assert.equal(forecast?.basis, CLIPS_BASIS, stage);
+  }
+  const oneOfThree: Running = { stage: 'extracting_clips', stageSeconds: 100, percent: 81 };
+  near((await forecastFor(running('r1', 'extracting_clips'), sourcesFor({ running: ['r1'] }, [], { r1: oneOfThree }, { speeds: startUpOnly }).sources))?.finishesInSeconds, 200, 'one of three clips done after 100 s: two more like it');
+  // Before the listening there is nothing to go by.
+  for (const stage of ['probing_video', 'extracting_audio']) assert.deepEqual(await forecastFor(running('r1', stage), sourcesFor({ running: ['r1'] }, [], { r1: { stage, stageSeconds: 3, percent: 6 } }, { speeds: startUpOnly }).sources), {}, stage);
+});
+
+test('when the speed of listening is learned, what a time rests on is what it always was, whatever stage the video is in', async () => {
+  for (const state of [halfWayListening, makingClips, { stage: 'reusing_transcript', stageSeconds: 1, percent: 10 }]) {
+    const forecast = await forecastFor(running('r1', state.stage), sourcesFor({ running: ['r1'] }, [], { r1: state }).sources);
+    assert.equal(forecast?.basis, BASIS, state.stage);
+  }
+});
+
+test('a video that waits behind one that is being listened to is told when it starts, from the pace of that listening, but not when it ends: how long its own listening takes is not known', async () => {
+  const jobs = [running('r1'), job('w1')];
+  const { sources } = sourcesFor({ running: ['r1'], waiting: ['w1'] }, jobs, { r1: halfWayListening }, { speeds: startUpOnly });
+  const forecast = await forecastFor(jobs[1]!, sources);
+  assert.deepEqual(forecast?.ahead, { running: 1, waiting: 0 });
+  near(forecast?.startsInSeconds, LEFT_HALF_WAY); assert.equal(forecast?.finishesInSeconds, undefined); assert.equal(forecast?.basis, PACE_BASIS);
+  const afterClips = sourcesFor({ running: ['r1'], waiting: ['w1'] }, [running('r1', 'extracting_clips'), job('w1')], { r1: makingClips }, { speeds: startUpOnly });
+  const second = await forecastFor(job('w1'), afterClips.sources);
+  near(second?.startsInSeconds, RENDER); assert.equal(second?.basis, CLIPS_BASIS);
+  // With two places the one that is free first decides, and what is said rests on the rougher of the two times that are known.
+  const two = sourcesFor({ places: 2, running: ['r1', 'r2'], waiting: ['w1'] }, [running('r1'), running('r2', 'extracting_clips'), job('w1')], { r1: halfWayListening, r2: makingClips }, { speeds: startUpOnly });
+  const third = await forecastFor(job('w1'), two.sources);
+  near(third?.startsInSeconds, RENDER, 'the one that is making its clips is done first'); assert.equal(third?.basis, PACE_BASIS);
+});
+
+test('a video that waits behind another that waits is told nothing about time without a speed of listening, because how long the one in front takes is not known', async () => {
+  const jobs = [running('r1'), job('w1'), job('w2')];
+  const { sources } = sourcesFor({ running: ['r1'], waiting: ['w1', 'w2'] }, jobs, { r1: halfWayListening }, { speeds: startUpOnly });
+  assert.deepEqual(await forecastFor(jobs[2]!, sources), { ahead: { running: 1, waiting: 1 } });
+  assert.deepEqual(await forecastFor(job('w1'), sourcesFor({ running: ['r1'], waiting: ['w1'] }, [running('r1'), job('w1')], {}, { speeds: startUpOnly }).sources), { ahead: { running: 1, waiting: 0 } }, 'nor behind a video that works but has told nothing yet');
+});
+
+test('how busy the server is tells when a video uploaded now would start from the pace of the listening, and what that rests on; with videos waiting it tells nothing, as before', async () => {
+  const jobs = [running('r1'), job('w1')];
+  const one = await loadOf(sourcesFor({ running: ['r1'] }, jobs, { r1: halfWayListening }, { speeds: startUpOnly }).sources);
+  assert.deepEqual({ ...one, newVideoStartsInSeconds: undefined }, { running: 1, waiting: 0, places: 1, newVideoStartsInSeconds: undefined, basis: PACE_BASIS });
+  near(one.newVideoStartsInSeconds, LEFT_HALF_WAY);
+  const clips = await loadOf(sourcesFor({ running: ['r1'] }, jobs, { r1: makingClips }, { speeds: startUpOnly }).sources);
+  near(clips.newVideoStartsInSeconds, RENDER); assert.equal(clips.basis, CLIPS_BASIS);
+  assert.deepEqual(await loadOf(sourcesFor({ running: ['r1'], waiting: ['w1'] }, jobs, { r1: halfWayListening }, { speeds: startUpOnly }).sources), { running: 1, waiting: 1, places: 1 });
+  assert.deepEqual(await loadOf(sourcesFor({ running: ['r1'] }, jobs, { r1: { stage: 'transcribing', stageSeconds: 5, percent: 10 } }, { speeds: startUpOnly }).sources), { running: 1, waiting: 0, places: 1 }, 'a video that has told nothing yet');
+});
+
+test('the line moves when the video that has least left is done, which can be told from its pace without a speed of listening', async () => {
+  const jobs = [running('r1'), job('w1')];
+  near(await placeFreesIn(sourcesFor({ running: ['r1'], waiting: ['w1'] }, jobs, { r1: halfWayListening }, { speeds: startUpOnly }).sources), LEFT_HALF_WAY);
+  assert.equal(await placeFreesIn(sourcesFor({ running: ['r1'], waiting: ['w1'] }, jobs, { r1: { stage: 'transcribing', stageSeconds: 5, percent: 10 } }, { speeds: startUpOnly }).sources), undefined);
+});
+
+test('the clips of a video are as long as the finished videos showed they come out, for the length that was chosen, and the times follow', async () => {
+  const sure: KnownSpeeds = { ...learned, clipShare: { value: 0.8, samples: 5 } };   // the clips of the last five videos lay four fifths of the way from the shortest to the longest length
+  // Three clips of 52 s (four fifths of the way from 20 to 60) instead of 40 s.
+  const render = 3.4 * 3 * 52;
+  const reusing: Running = { stage: 'reusing_transcript', stageSeconds: 1, percent: 10 };
+  near((await forecastFor(running('r1', 'reusing_transcript'), sourcesFor({ running: ['r1'] }, [], { r1: reusing }, { speeds: sure }).sources))?.finishesInSeconds, render);
+  const waiting = await forecastFor(job('w1'), sourcesFor({ waiting: ['w1'] }, [job('w1')], {}, { speeds: sure }).sources);
+  near(waiting?.finishesInSeconds, 12 + LISTEN + render, 'a video that waits has its clips counted the same way');
+  // The share is of the range that was chosen: 15 to 30 s for "short", which is 27 s.
+  const short = job('w2', { options: { ...defaultJobOptions, clipLength: 'short' } });
+  near((await forecastFor(short, sourcesFor({ waiting: ['w2'] }, [short], {}, { speeds: sure }).sources))?.finishesInSeconds, 12 + LISTEN + 3.4 * 3 * 27);
+  // And the same video with nothing seen is told as it always was.
+  near((await forecastFor(job('w1'), sourcesFor({ waiting: ['w1'] }, [job('w1')], {}).sources))?.finishesInSeconds, WHOLE);
+  // The load of the server counts the clips of the video in line with the same length.
+  const line = [running('r1', 'reusing_transcript')];
+  near((await loadOf(sourcesFor({ running: ['r1'] , waiting: ['w1'] }, [...line, job('w1')], { r1: reusing }, { speeds: sure }).sources)).newVideoStartsInSeconds, render + 12 + LISTEN + render);
+});

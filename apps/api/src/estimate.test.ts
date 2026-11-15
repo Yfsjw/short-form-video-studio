@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { defaultJobOptions, type JobOptions } from './domain.js';
-import { LISTENING_SHARE_OF_LIMIT, LISTEN_WINDOW_SECONDS, estimateWork, listenedSeconds, listeningVerdict, longestListenable, roughly, startsIn, timeLeft, workFor, type Speeds, type Work } from './estimate.js';
+import { DEFAULT_CLIP_SHARE, LISTENING_SHARE_OF_LIMIT, LISTEN_WINDOW_SECONDS, clipRangeFor, estimateWork, listenedSeconds, listeningVerdict, longestListenable, restingOf, roughly, startsIn, timeLeft, workFor, type Speeds, type Work } from './estimate.js';
 import { stageFraction, stageProgress } from './progress.js';
 
 /** What the live server was seen to do on 10 November 2026 (see the README): about 3.4 seconds to listen to a second of speech, about 3.4 to make a second of clip. */
@@ -229,4 +229,100 @@ test('nothing is said against a video when the speed of listening, the limit or 
   assert.equal(listeningVerdict(900, { listen: 3.4 }, 0), undefined);
   assert.equal(listeningVerdict(900, { listen: 3.4 }, Number.NaN), undefined);
   assert.equal(listeningVerdict(0, { listen: 3.4 }, 3600), undefined);
+});
+
+// ---- How long a clip comes out, and what is told before the speed of listening is known ----
+
+const defaults = { clipCount: 3, clipSeconds: { min: 20, max: 60 } };
+
+test('a clip is expected to be as long as the share of the allowed range that was seen, and the middle of it when nothing was seen', () => {
+  assert.equal(DEFAULT_CLIP_SHARE, 0.5);
+  near(workFor(defaultJobOptions, 600, defaults, 0.8).clipSeconds, 52, 'four fifths of the way from 20 to 60');
+  near(workFor(defaultJobOptions, 600, defaults, 0).clipSeconds, 20); near(workFor(defaultJobOptions, 600, defaults, 1).clipSeconds, 60);
+  near(workFor({ ...defaultJobOptions, clipLength: 'short' }, 600, defaults, 0.8).clipSeconds, 27, 'the share is of the range that was chosen: 15 to 30');
+  near(workFor({ ...defaultJobOptions, clipLength: 'medium' }, 600, defaults, 0.2).clipSeconds, 36);
+  near(workFor({ ...defaultJobOptions, clipLength: 'long' }, 600, defaults, 0.2).clipSeconds, 66);
+  near(workFor(defaultJobOptions, 600, defaults).clipSeconds, 40, 'without a share, the middle, as it always was');
+  near(workFor(defaultJobOptions, 600, defaults, undefined).clipSeconds, 40);
+  for (const odd of [Number.NaN, -0.1, 1.1, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) near(workFor(defaultJobOptions, 600, defaults, odd).clipSeconds, 40, `a share of ${odd} is not one: the middle`);
+  assert.equal(workFor({ ...defaultJobOptions, clipCount: 2 }, 600, defaults, 0.8).clipCount, 2, 'the share changes how long a clip is and nothing else');
+  // A longer clip is more to make.
+  const work = (share: number) => estimateWork(workFor(defaultJobOptions, 600, defaults, share), slow)!.renderSeconds;
+  near(work(0.5), 3.4 * 3 * 40); near(work(0.8), 3.4 * 3 * 52); assert.ok(work(0.8) > work(0.5));
+});
+
+test('the lengths a clip may have are the ones behind the name that was chosen, and the server\'s own range for `auto`; a name nobody knows has none', () => {
+  assert.deepEqual(clipRangeFor('auto', defaults), { min: 20, max: 60 });
+  assert.deepEqual(clipRangeFor('short', defaults), { min: 15, max: 30 });
+  assert.deepEqual(clipRangeFor('medium', defaults), { min: 30, max: 60 });
+  assert.deepEqual(clipRangeFor('long', defaults), { min: 60, max: 90 });
+  for (const unknown of ['', 'huge', 'constructor', '__proto__', 'toString', 'hasOwnProperty']) assert.equal(clipRangeFor(unknown, defaults), undefined, unknown);
+});
+
+/** What is known when the server has only measured making a clip (at start-up, or from a few videos) and has not learned how long listening takes. */
+const clipsOnly: Speeds = { render: 3.4 };
+const renderOfTenMinutes = 3.4 * 3 * 45;   // three clips of 45 s
+
+test('without a speed of listening, a video that is being listened to tells how long that takes by how far it has got once it is a twentieth of the way and has run for 30 seconds, and its clips are added', () => {
+  const five = stageFraction('transcribing', 13)!; near(five, 0.05);
+  near(timeLeft({ stage: 'transcribing', stageSeconds: 100, percent: 13 }, tenMinutes, clipsOnly), (100 * (1 - five)) / five + renderOfTenMinutes, 'a twentieth after 100 s: nineteen times as long again');
+  near(timeLeft({ stage: 'transcribing', stageSeconds: 1000, percent: 40 }, tenMinutes, clipsOnly), 1000 + renderOfTenMinutes, 'half way after 1000 s: 1000 s more');
+  near(timeLeft({ stage: 'transcribing', stageSeconds: 30, percent: 40 }, tenMinutes, clipsOnly), 30 + renderOfTenMinutes, '30 s are enough');
+  near(timeLeft({ stage: 'transcribing', stageSeconds: 100, percent: 70 }, tenMinutes, clipsOnly), renderOfTenMinutes, 'listening that is done leaves the clips');
+  // Not enough to go by: nothing is told, however long it has run, and the estimate is not made up from a speed that is not known.
+  assert.equal(timeLeft({ stage: 'transcribing', stageSeconds: 29.9, percent: 40 }, tenMinutes, clipsOnly), undefined, 'under 30 s');
+  assert.equal(timeLeft({ stage: 'transcribing', stageSeconds: 100, percent: 12.9 }, tenMinutes, clipsOnly), undefined, 'under a twentieth (4.8%)');
+  assert.equal(timeLeft({ stage: 'transcribing', stageSeconds: 3000, percent: 11.25 }, tenMinutes, clipsOnly), undefined, '2% is enough when the speed is known (see above), but not when the pace is all there is');
+  assert.equal(timeLeft({ stage: 'transcribing', stageSeconds: 0, percent: 10 }, tenMinutes, clipsOnly), undefined, 'the start');
+  assert.equal(timeLeft({ stage: 'transcribing', stageSeconds: 100, percent: Number.NaN }, tenMinutes, clipsOnly), undefined, 'a progress that is not a number says nothing');
+  assert.equal(timeLeft({ stage: 'transcribing', stageSeconds: Number.NaN, percent: 40 }, tenMinutes, clipsOnly), undefined);
+  // When the speed of listening is known, 2% is enough, as before: the pace only has the estimate to be better than.
+  near(timeLeft({ stage: 'transcribing', stageSeconds: 30, percent: 11.25 }, tenMinutes, slow), (30 * (1 - stageFraction('transcribing', 11.25)!)) / stageFraction('transcribing', 11.25)! + estimateWork(tenMinutes, slow)!.renderSeconds);
+});
+
+test('a video whose listening is over has only its clips left, and that needs no speed of listening; the stages before that need it', () => {
+  near(timeLeft({ stage: 'reusing_transcript', stageSeconds: 1, percent: 10 }, tenMinutes, clipsOnly), renderOfTenMinutes);
+  near(timeLeft({ stage: 'detecting_highlights', stageSeconds: 1, percent: 70 }, tenMinutes, clipsOnly), renderOfTenMinutes);
+  near(timeLeft({ stage: 'extracting_clips', stageSeconds: 0, percent: 72 }, tenMinutes, clipsOnly), renderOfTenMinutes);
+  near(timeLeft({ stage: 'extracting_clips', stageSeconds: 10, percent: 72 }, tenMinutes, clipsOnly), renderOfTenMinutes - 10);
+  near(timeLeft({ stage: 'extracting_clips', stageSeconds: 100, percent: stageProgress('extracting_clips', 1 / 3) }, tenMinutes, clipsOnly), 200, 'one of three done after 100 s: two more like it');
+  near(timeLeft({ stage: 'extracting_clips', stageSeconds: 99_999, percent: 72 }, tenMinutes, clipsOnly), renderOfTenMinutes / 10, 'a tenth of it is always left until it shows progress');
+  // The same as when the speed of listening is known: what is left of the clips does not depend on it.
+  for (const stage of ['reusing_transcript', 'detecting_highlights', 'extracting_clips']) for (const stageSeconds of [0, 40, 400]) for (const percent of [10, 72, 85]) {
+    assert.equal(timeLeft({ stage, stageSeconds, percent }, tenMinutes, clipsOnly), timeLeft({ stage, stageSeconds, percent }, tenMinutes, slow), `${stage} ${stageSeconds} ${percent}`);
+  }
+  // Before there is anything to go by there is nothing to say.
+  for (const stage of ['queued', 'preparing_source', 'saving_source', 'restoring_source', 'waiting_for_capacity', 'waiting_to_retry', 'probing_video', 'extracting_audio']) assert.equal(timeLeft({ stage, stageSeconds: 5, percent: 6 }, tenMinutes, clipsOnly), undefined, stage);
+  for (const stage of ['clip_extraction_complete', 'failed', 'stopped', 'a stage from the future']) assert.equal(timeLeft({ stage, stageSeconds: 3, percent: 50 }, tenMinutes, clipsOnly), undefined, stage);
+});
+
+test('nothing is told about the time left without the speed of making a clip, at any stage, however well listening is going', () => {
+  const stages = ['queued', 'probing_video', 'extracting_audio', 'transcribing', 'reusing_transcript', 'detecting_highlights', 'extracting_clips'];
+  for (const speeds of [{}, { listen: 3.4 }, { listen: 3.4, extractAudio: 0.02 }] as Speeds[]) for (const stage of stages) {
+    assert.equal(timeLeft({ stage, stageSeconds: 500, percent: 50 }, tenMinutes, speeds), undefined, `${stage} ${JSON.stringify(speeds)}`);
+  }
+  for (const stage of stages) assert.equal(timeLeft({ stage, stageSeconds: 500, percent: 50 }, { ...tenMinutes, clipSeconds: 0 }, clipsOnly), undefined, `${stage}: work that makes no sense`);
+});
+
+test('what a time rests on is the learned speeds when the speed of listening is known, and otherwise the pace of the listening or the clips alone', () => {
+  for (const stage of ['transcribing', 'extracting_clips', 'reusing_transcript', 'queued']) assert.equal(restingOf(stage, slow), 'learned', stage);
+  assert.equal(restingOf('transcribing', clipsOnly), 'own pace');
+  for (const stage of ['extracting_clips', 'reusing_transcript', 'detecting_highlights', 'queued', 'extracting_audio']) assert.equal(restingOf(stage, clipsOnly), 'clips only', stage);
+  assert.equal(restingOf('transcribing', { listen: 0, render: 3 }), 'own pace', 'a speed of listening that is not a speed is not one');
+  assert.equal(restingOf('transcribing', {}), 'own pace');
+});
+
+test('without the speed of listening a time is never negative or not a number (over many made-up cases)', () => {
+  const next = randoms(23);
+  const stages = ['queued', 'probing_video', 'extracting_audio', 'transcribing', 'reusing_transcript', 'detecting_highlights', 'extracting_clips'];
+  let told = 0;
+  for (let round = 0; round < 800; round += 1) {
+    const stage = stages[Math.floor(next() * stages.length)]!;
+    const left = timeLeft({ stage, stageSeconds: next() * 20_000 - 100, percent: next() * 120 - 10 }, { videoSeconds: 5 + next() * 7200, clipCount: 1 + Math.floor(next() * 5), clipSeconds: 10 + next() * 80 }, { extractAudio: next() * 0.1, render: 0.5 + next() * 8 });
+    if (left === undefined) continue;
+    told += 1;
+    assert.ok(Number.isFinite(left) && left >= 0, `${stage}: ${left}`);
+    assert.ok(stage !== 'queued' && stage !== 'probing_video' && stage !== 'extracting_audio', `${stage} must say nothing without the speed of listening`);
+  }
+  assert.ok(told > 100, `a good many of the cases do get a time (${told})`);
 });

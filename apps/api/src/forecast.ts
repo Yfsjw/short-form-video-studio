@@ -1,11 +1,12 @@
 import type { VideoJob } from './domain.js';
-import { estimateWork, startsIn, timeLeft, workFor, type Running, type Work, type WorkDefaults } from './estimate.js';
+import { estimateWork, restingOf, startsIn, timeLeft, workFor, type Resting, type Running, type Work, type WorkDefaults } from './estimate.js';
 import type { QueueView } from './pipeline.js';
-import { describeBasis, type KnownSpeeds } from './speeds.js';
+import { describeBasisFor, type KnownSpeeds } from './speeds.js';
 
 /**
  * What a person is told about time: how long their video should take, and where it is in line. All of it is a rough estimate (estimate.ts), and a figure is only
- * given when it can be worked out from what is known: a video whose length is not known, or a server whose speed is not known yet, gets no figure.
+ * given when it can be worked out from what is known: a video whose length is not known, or a server whose speed is not known yet, gets no figure. (A video that is being
+ * listened to is the one exception to needing the speed of listening: once it has got far enough it tells how long that takes itself, and what is said then rests on that.)
  */
 
 /** Where the things a forecast needs come from (the pipeline, the database, the speed book), so that it can be tested without them. */
@@ -28,21 +29,30 @@ export interface Forecast {
   basis?: string;
 }
 
-const workOf = (job: VideoJob, defaults: WorkDefaults): Work | undefined => (job.durationSeconds !== null && job.durationSeconds > 0 ? workFor(job.options, job.durationSeconds, defaults) : undefined);
+const workOf = (job: VideoJob, defaults: WorkDefaults, known: KnownSpeeds): Work | undefined => (job.durationSeconds !== null && job.durationSeconds > 0 ? workFor(job.options, job.durationSeconds, defaults, known.clipShare?.value) : undefined);
 
-/** How long the jobs that run (`busy`) still need, and how long the jobs in front of a waiting one (`ahead`) will take, from their records. */
+/** What several times rest on when they are put together: the roughest of the kinds there are (a time with no learned speed of listening behind it is rougher than one with). */
+const roughest = (kinds: readonly Resting[]): Resting => (kinds.includes('own pace') ? 'own pace' : kinds.includes('clips only') ? 'clips only' : 'learned');
+
+/**
+ * How long the jobs that run (`busy`) still need, and how long the jobs in front of a waiting one (`ahead`) will take, from their records; and what the times of the
+ * running jobs that have one rest on (`resting`).
+ */
 async function timesAhead(sources: ForecastSources, known: KnownSpeeds, running: string[], waitingAhead: string[]) {
   const ids = [...running, ...waitingAhead];
   const jobs = new Map((ids.length ? await sources.jobs(ids) : []).map((job) => [job.id, job]));
+  const resting: Resting[] = [];
   const busy = running.map((id) => {
-    const job = jobs.get(id); const work = job && workOf(job, sources.defaults); const state = sources.runState(id);
-    return work && state ? timeLeft(state, work, known.speeds) : undefined;
+    const job = jobs.get(id); const work = job && workOf(job, sources.defaults, known); const state = sources.runState(id);
+    const left = work && state ? timeLeft(state, work, known.speeds) : undefined;
+    if (left !== undefined && state) resting.push(restingOf(state.stage, known.speeds));
+    return left;
   });
   const ahead = waitingAhead.map((id) => {
-    const job = jobs.get(id); const work = job && workOf(job, sources.defaults);
+    const job = jobs.get(id); const work = job && workOf(job, sources.defaults, known);
     return work ? estimateWork(work, known.speeds)?.totalSeconds : undefined;
   });
-  return { busy, ahead };
+  return { busy, ahead, resting: roughest(resting) };
 }
 
 /**
@@ -56,23 +66,25 @@ export async function forecastFor(job: VideoJob, sources: ForecastSources): Prom
   const isRunning = view.running.includes(job.id);
   if (!isRunning && place < 0) return undefined;
   const known = await sources.speeds();
-  const basis = describeBasis(known);
-  const work = workOf(job, sources.defaults);
-  const withBasis = (forecast: Forecast): Forecast => (forecast.startsInSeconds !== undefined || forecast.finishesInSeconds !== undefined) && basis ? { ...forecast, basis } : forecast;
+  const work = workOf(job, sources.defaults, known);
+  const withBasis = (forecast: Forecast, resting: Resting): Forecast => {
+    const basis = describeBasisFor(known, resting);
+    return (forecast.startsInSeconds !== undefined || forecast.finishesInSeconds !== undefined) && basis ? { ...forecast, basis } : forecast;
+  };
 
   if (isRunning) {
     const state = sources.runState(job.id);
     const left = work && state ? timeLeft(state, work, known.speeds) : undefined;
-    return withBasis(left === undefined ? {} : { finishesInSeconds: left });
+    return left === undefined || !state ? {} : withBasis({ finishesInSeconds: left }, restingOf(state.stage, known.speeds));
   }
   const forecast: Forecast = { ahead: { running: view.running.length, waiting: place } };
-  const { busy, ahead } = await timesAhead(sources, known, view.running, view.waiting.slice(0, place));
+  const { busy, ahead, resting } = await timesAhead(sources, known, view.running, view.waiting.slice(0, place));
   const starts = startsIn(busy, ahead, view.places);
   if (starts === undefined) return forecast;
   forecast.startsInSeconds = starts;
   const whole = work && estimateWork(work, known.speeds);
   if (whole) forecast.finishesInSeconds = starts + whole.totalSeconds;
-  return withBasis(forecast);
+  return withBasis(forecast, resting);
 }
 
 /**
@@ -107,8 +119,8 @@ export async function loadOf(sources: ForecastSources): Promise<Load> {
   // Videos that are still getting ready will join the line in an order nobody knows yet, and their length is not known to the line.
   if (view.other > 0) return load;
   const known = await sources.speeds();
-  const { busy, ahead } = await timesAhead(sources, known, view.running, view.waiting);
+  const { busy, ahead, resting } = await timesAhead(sources, known, view.running, view.waiting);
   const starts = startsIn(busy, ahead, view.places);
-  const basis = describeBasis(known);
+  const basis = describeBasisFor(known, resting);
   return starts === undefined ? load : { ...load, newVideoStartsInSeconds: starts, ...(basis ? { basis } : {}) };
 }

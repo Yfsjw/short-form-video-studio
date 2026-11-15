@@ -55,10 +55,26 @@ export interface Work {
 /** The server's own defaults for what a person does not choose (CLIP_MAX_CANDIDATES and the length range of the clips). */
 export interface WorkDefaults { clipCount: number; clipSeconds: { min: number; max: number }; }
 
-/** The work a video of `videoSeconds` asks for, given what the person chose (the middle of the length range stands for how long a clip is). */
-export function workFor(options: JobOptions, videoSeconds: number, defaults: WorkDefaults): Work {
-  const range = options.clipLength === 'auto' ? defaults.clipSeconds : clipLengthRanges[options.clipLength];
-  return { videoSeconds, clipCount: options.clipCount ?? defaults.clipCount, clipSeconds: (range.min + range.max) / 2 };
+/**
+ * Where a clip is expected to lie between the shortest and the longest length allowed (0 is the shortest, 1 the longest) when nothing has been seen of how long
+ * clips really come out on this server: the middle. What the finished videos show replaces it (see `learnClipShare` in speeds.ts).
+ */
+export const DEFAULT_CLIP_SHARE = 0.5;
+
+/** The shortest and longest a clip may be for the length the person chose (`auto` is the server's own range). Nothing for a choice that is not known. */
+export function clipRangeFor(clipLength: string, defaults: WorkDefaults): { min: number; max: number } | undefined {
+  if (clipLength === 'auto') return defaults.clipSeconds;
+  return Object.hasOwn(clipLengthRanges, clipLength) ? clipLengthRanges[clipLength as keyof typeof clipLengthRanges] : undefined;
+}
+
+/**
+ * The work a video of `videoSeconds` asks for, given what the person chose. How long a clip is stands at `clipShare` of the way from the shortest to the longest length
+ * allowed: the middle unless something else has been seen (a share that is not a number from 0 to 1 is the middle as well).
+ */
+export function workFor(options: JobOptions, videoSeconds: number, defaults: WorkDefaults, clipShare: number = DEFAULT_CLIP_SHARE): Work {
+  const range = clipRangeFor(options.clipLength, defaults) ?? defaults.clipSeconds;
+  const share = Number.isFinite(clipShare) && clipShare >= 0 && clipShare <= 1 ? clipShare : DEFAULT_CLIP_SHARE;
+  return { videoSeconds, clipCount: options.clipCount ?? defaults.clipCount, clipSeconds: range.min + share * (range.max - range.min) };
 }
 
 export interface Estimate { extractSeconds: number; listenSeconds: number; renderSeconds: number; totalSeconds: number; }
@@ -66,16 +82,26 @@ export interface Estimate { extractSeconds: number; listenSeconds: number; rende
 const positive = (value: number | undefined): value is number => value !== undefined && Number.isFinite(value) && value > 0;
 
 /**
- * How long the whole of `work` takes, once it has started. Nothing when the speed of listening or of making a clip is not known, or when the work makes no
- * sense. A video too short to hold the clips asked for makes fewer (at least one), and a clip is never longer than the video.
+ * How long making the clips of `work` takes, once the work has got there. Nothing when the speed of making a clip is not known, or when the work makes no sense. A
+ * video too short to hold the clips asked for makes fewer (at least one), and a clip is never longer than the video.
  */
-export function estimateWork(work: Work, speeds: Speeds): Estimate | undefined {
-  if (!positive(speeds.listen) || !positive(speeds.render)) return undefined;
+function renderOf(work: Work, speeds: Speeds): number | undefined {
+  if (!positive(speeds.render)) return undefined;
   if (!positive(work.videoSeconds) || !positive(work.clipSeconds) || !(work.clipCount >= 1)) return undefined;
   const clips = Math.max(1, Math.min(Math.floor(work.clipCount), Math.floor(work.videoSeconds / work.clipSeconds)));
+  return speeds.render * clips * Math.min(work.clipSeconds, work.videoSeconds);
+}
+
+/**
+ * How long the whole of `work` takes, once it has started. Nothing when the speed of listening or of making a clip is not known, or when the work makes no
+ * sense (see `renderOf` for the clips).
+ */
+export function estimateWork(work: Work, speeds: Speeds): Estimate | undefined {
+  if (!positive(speeds.listen)) return undefined;
+  const renderSeconds = renderOf(work, speeds);
+  if (renderSeconds === undefined) return undefined;
   const extractSeconds = positive(speeds.extractAudio) ? speeds.extractAudio * work.videoSeconds : 0;
   const listenSeconds = speeds.listen * listenedSeconds(work.videoSeconds);
-  const renderSeconds = speeds.render * clips * Math.min(work.clipSeconds, work.videoSeconds);
   return { extractSeconds, listenSeconds, renderSeconds, totalSeconds: extractSeconds + listenSeconds + renderSeconds };
 }
 
@@ -85,34 +111,65 @@ export interface Running { stage: string; stageSeconds: number; percent: number;
 /** What a stage has to have behind it before its own pace says more than the estimate does. */
 const PACE_MIN_FRACTION = 0.02;
 const PACE_MIN_SECONDS = 30;
+/**
+ * What listening has to have behind it before its own pace is trusted on its own, when no speed of listening has been learned and there is nothing else to go by. The
+ * progress is told in steps of a sixtieth of the stage, so the fraction is only as exact as that, and a few percent can be a window or two of 30 seconds: early on
+ * the pace can be far off, and later it is much better.
+ */
+const PACE_ALONE_MIN_FRACTION = 0.05;
+
+/** What is left of a stage that began `elapsed` seconds ago and is `fraction` of the way through, judging by the pace it has shown, once it has shown enough of it (nothing before). */
+function paceLeft(elapsed: number, fraction: number, minFraction: number): number | undefined {
+  return fraction >= minFraction && elapsed >= PACE_MIN_SECONDS ? (elapsed * (1 - fraction)) / fraction : undefined;
+}
 
 /** A stage that began `elapsed` seconds ago and is `fraction` of the way through, expected to take `whole` seconds: what is left of it. */
 function leftInStage(elapsed: number, fraction: number, whole: number): number {
   // Once the stage has shown its own pace that is the better guide, because it is this video on this server right now.
-  if (fraction >= PACE_MIN_FRACTION && elapsed >= PACE_MIN_SECONDS) return (elapsed * (1 - fraction)) / fraction;
   // Before that, the estimate, never counting the stage as done early and never leaving less than a tenth of it to do.
-  return Math.max(whole - elapsed, whole / 10) * (1 - fraction);
+  return paceLeft(elapsed, fraction, PACE_MIN_FRACTION) ?? Math.max(whole - elapsed, whole / 10) * (1 - fraction);
 }
 
 /** The stages before any heavy work: a video in them has all of it ahead. */
 const notStarted = new Set(['queued', 'preparing_source', 'saving_source', 'restoring_source', 'waiting_for_capacity', 'waiting_to_retry', 'probing_video']);
 
 /**
+ * What a time that is told rests on besides the speed of making a clip: `learned` is the speeds this server has learned from the videos it finished (the usual case);
+ * `own pace` is how far this video itself has got with being listened to, which is all there is while the server has not learned a speed of listening yet; `clips only`
+ * is a video whose listening is over, so that only the clips are left and the speed of listening does not matter.
+ */
+export type Resting = 'learned' | 'own pace' | 'clips only';
+
+/** What the time left of a video in `stage` rests on (see `Resting`) when the speeds of the server are `speeds`. */
+export function restingOf(stage: string, speeds: Speeds): Resting {
+  if (positive(speeds.listen)) return 'learned';
+  return stage === 'transcribing' ? 'own pace' : 'clips only';
+}
+
+/**
  * How much longer a video that is being worked on needs, or nothing when it cannot be said (a stage that is not a stretch of work, a speed that is not
- * known). Each long stage reports how far along it is, so once it has shown its pace that is used instead of the estimate.
+ * known). Each long stage reports how far along it is, so once it has shown its pace that is used instead of the estimate. The speed of listening is only
+ * needed until then: a video that is being listened to tells how long that takes by how far it has got (once it has got far enough), and a video whose
+ * listening is over has only its clips left, which need the speed of making a clip and nothing else. Nothing at all without that speed.
  */
 export function timeLeft(running: Running, work: Work, speeds: Speeds): number | undefined {
+  const render = renderOf(work, speeds);
+  if (render === undefined) return undefined;
   const whole = estimateWork(work, speeds);
-  if (!whole) return undefined;
   const elapsed = Number.isFinite(running.stageSeconds) ? Math.max(0, running.stageSeconds) : 0;
   const { stage } = running;
-  if (notStarted.has(stage)) return whole.totalSeconds;
+  if (notStarted.has(stage)) return whole?.totalSeconds;
+  const fraction = stageFraction(stage, running.percent) ?? 0;
   switch (stage) {
-    case 'extracting_audio': return Math.max(0, whole.extractSeconds - elapsed) + whole.listenSeconds + whole.renderSeconds;
-    case 'transcribing': return leftInStage(elapsed, stageFraction(stage, running.percent) ?? 0, whole.listenSeconds) + whole.renderSeconds;
+    case 'extracting_audio': return whole && Math.max(0, whole.extractSeconds - elapsed) + whole.listenSeconds + whole.renderSeconds;
+    case 'transcribing': {
+      if (whole) return leftInStage(elapsed, fraction, whole.listenSeconds) + render;
+      const listening = paceLeft(elapsed, fraction, PACE_ALONE_MIN_FRACTION);
+      return listening === undefined ? undefined : listening + render;
+    }
     case 'reusing_transcript':
-    case 'detecting_highlights': return whole.renderSeconds;
-    case 'extracting_clips': return leftInStage(elapsed, stageFraction(stage, running.percent) ?? 0, whole.renderSeconds);
+    case 'detecting_highlights': return render;
+    case 'extracting_clips': return leftInStage(elapsed, fraction, render);
     default: return undefined;
   }
 }

@@ -517,7 +517,7 @@ test('the jobs that finished most recently are listed with what they show about 
   await sleep(25);
   const since = new Date().toISOString();
   await sleep(25);
-  await complete('first');
+  await complete('first', { options: { ...defaultJobOptions, clipLength: 'long' } });
   for (const [id, seconds, status] of [['c1', 45, 'completed'], ['c2', 45, 'completed'], ['c3', 45, 'failed'], ['c4', 30, 'queued']] as const) await db.createClip({ ...makeClip(id, 'first'), durationSeconds: seconds, status });
   await sleep(10);
   await complete('second', { durationSeconds: 300, options: { ...defaultJobOptions, framing: 'face' } });
@@ -528,9 +528,9 @@ test('the jobs that finished most recently are listed with what they show about 
 
   const runs = await db.listRecentRuns(10, since);
   assert.deepEqual(runs, [
-    { videoSeconds: 300, clipSeconds: 0, framing: 'face', timings },
-    { videoSeconds: 600, clipSeconds: 90, framing: 'center', timings },
-  ], 'only completed jobs with a length and timings, since the moment, the latest first; only clips that were made count, and the way the pictures were cut is read from the options');
+    { videoSeconds: 300, clipSeconds: 0, clipCount: 0, clipLength: 'auto', framing: 'face', timings },
+    { videoSeconds: 600, clipSeconds: 90, clipCount: 2, clipLength: 'long', framing: 'center', timings },
+  ], 'only completed jobs with a length and timings, since the moment, the latest first; only clips that were made count (how many, and how long together), and the clip length that was chosen and the way the pictures were cut are read from the options');
   assert.deepEqual((await db.listRecentRuns(1, since)).map((run) => run.videoSeconds), [300], 'no more than the limit');
   assert.equal((await db.listRecentRuns(10, since)).length, 2);
   assert.ok((await db.listRecentRuns(10, new Date(0).toISOString())).length === 3, 'the job from before the moment is there when the moment is earlier');

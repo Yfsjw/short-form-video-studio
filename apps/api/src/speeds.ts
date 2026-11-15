@@ -1,4 +1,4 @@
-import { listenedSeconds, type MeasuredSpeeds, type Speeds } from './estimate.js';
+import { clipRangeFor, listenedSeconds, type MeasuredSpeeds, type Resting, type Speeds, type WorkDefaults } from './estimate.js';
 
 /**
  * Where the speeds of this server come from (see estimate.ts for what they are used for). The speed of listening, which is most of the time a video takes, is learned from
@@ -17,6 +17,10 @@ export interface FinishedRun {
   videoSeconds: number;
   /** The length of all the clips that were made from it, in seconds. */
   clipSeconds: number;
+  /** How many clips were made from it. Without it, the job says nothing about how long clips come out. */
+  clipCount?: number;
+  /** The clip length that was chosen (`auto`, `short`, `medium` or `long`), which says between what lengths the clips lie. Without it, the job says nothing about how long clips come out. */
+  clipLength?: string;
   /** How the pictures of the clips were cut. Following a face takes longer than the other ways, so those jobs are left out of the speed of making clips. */
   framing: string;
   /** How long each stage took, in milliseconds. */
@@ -62,9 +66,37 @@ export function learnSpeeds(runs: readonly FinishedRun[]): LearnedSpeeds {
   return { speeds, samples: { extractAudio: samples.extractAudio.length, listen: samples.listen.length, render: samples.render.length } };
 }
 
+/** How long the clips of finished jobs really came out: where between the shortest and the longest length allowed (0 to 1), the median over this many jobs. */
+export interface LearnedClipShare { value: number; samples: number; }
+
+/**
+ * Where the clips of the finished jobs lay between the shortest and the longest length they were allowed (`DEFAULT_CLIP_SHARE` in estimate.ts says where they are
+ * expected to when nothing has been seen): the median, over the jobs, of how far from the shortest length the average clip of the job was, as a share of the range
+ * (0 to 1). That is a share and not a number of seconds so that jobs that chose different lengths (and the server's own range) can be put together. Only jobs that tell
+ * it are used: those that know how many clips they made and which length was chosen, and whose video was at least twice as long as the longest clip allowed (in a shorter
+ * one the clips are cut short by the video, which says nothing about what the server chooses). Seen in fewer than `MIN_SAMPLES` jobs it is left out.
+ */
+export function learnClipShare(runs: readonly FinishedRun[], defaults: WorkDefaults): LearnedClipShare | undefined {
+  const shares: number[] = [];
+  for (const run of runs) {
+    const range = run.clipLength === undefined ? undefined : clipRangeFor(run.clipLength, defaults);
+    if (!range || !(range.max > range.min)) continue;
+    if (!Number.isFinite(run.videoSeconds) || run.videoSeconds < 2 * range.max) continue;
+    if (!(run.clipCount !== undefined && run.clipCount >= 1) || !usable(run.clipSeconds)) continue;
+    shares.push(Math.min(Math.max((run.clipSeconds / run.clipCount - range.min) / (range.max - range.min), 0), 1));
+  }
+  const value = shares.length >= MIN_SAMPLES ? median(shares) : undefined;
+  return value === undefined ? undefined : { value, samples: shares.length };
+}
+
 /** Where a speed came from: the median of this many finished jobs, or the start-up check. */
 export type SpeedSource = { kind: 'learned'; samples: number } | { kind: 'measured' };
-export interface KnownSpeeds { speeds: Speeds; sources: Partial<Record<keyof Speeds, SpeedSource>>; }
+export interface KnownSpeeds {
+  speeds: Speeds;
+  sources: Partial<Record<keyof Speeds, SpeedSource>>;
+  /** How long clips have been coming out, when enough finished jobs say. */
+  clipShare?: LearnedClipShare;
+}
 
 /** In words, for a page: what the estimate rests on. The speed of listening (what most of the time is made of) is always learned; nothing is said when it is not known. */
 export function describeBasis(known: KnownSpeeds): string | undefined {
@@ -74,7 +106,24 @@ export function describeBasis(known: KnownSpeeds): string | undefined {
   return known.sources.render?.kind === 'measured' ? `${base} (and, for making the clips, on a test it made when it started)` : base;
 }
 
+/**
+ * In words, for a page: what a time of the given kind rests on (see `Resting` in estimate.ts). For the usual kind it is `describeBasis`. A time that does not rest on a learned
+ * speed of listening says what it does rest on instead: how fast the listening is going right now (the page may be that of another video than the one that is listened to,
+ * so it says no more than that), and how long making a clip takes (learned from the finished videos or, until there are enough, what the start-up check measured). Nothing when
+ * there is nothing to say, that is, when the speed of making a clip is not known either.
+ */
+export function describeBasisFor(known: KnownSpeeds, resting: Resting): string | undefined {
+  if (resting === 'learned') return describeBasis(known);
+  const render = known.sources.render;
+  const clips = render?.kind === 'learned' ? `how long this server took to make the clips of its last ${render.samples} videos`
+    : render?.kind === 'measured' ? 'a test this server made when it started, of how long a clip takes' : undefined;
+  if (!clips) return undefined;
+  return resting === 'own pace' ? `how fast the listening is going right now, and ${clips}` : clips;
+}
+
 export interface SpeedBookOptions {
+  /** What a video is given when the person chooses nothing (how many clips, and between what lengths): with it the lengths the clips of the finished jobs came out at can be measured against the lengths allowed (without it they are not learned). */
+  defaults?: WorkDefaults;
   now?: () => number;
   /** How long what was learned is used before the finished jobs are looked at again. */
   refreshMs?: number;
@@ -86,6 +135,7 @@ export interface SpeedBookOptions {
 export class SpeedBook {
   private measured: MeasuredSpeeds = {};
   private learned: LearnedSpeeds = { speeds: {}, samples: { extractAudio: 0, listen: 0, render: 0 } };
+  private clipShare: LearnedClipShare | undefined;
   private loadedAt: number | undefined;
   private loading: Promise<void> | undefined;
   private readonly now: () => number;
@@ -116,7 +166,7 @@ export class SpeedBook {
       if (learned !== undefined) { speeds[key] = learned; sources[key] = { kind: 'learned', samples: this.learned.samples[key] }; }
       else if (measured !== undefined) { speeds[key] = measured; sources[key] = { kind: 'measured' }; }
     }
-    return { speeds, sources };
+    return { speeds, sources, ...(this.clipShare ? { clipShare: this.clipShare } : {}) };
   }
 
   private refreshIfStale(): Promise<void> {
@@ -129,7 +179,11 @@ export class SpeedBook {
 
   /** Reads the finished jobs. Never rejects: a failure is told and what was learned before stays, and the next try is a refresh period away. */
   private async load() {
-    try { this.learned = learnSpeeds(await this.loadRuns()); }
+    try {
+      const runs = await this.loadRuns();
+      const learned = learnSpeeds(runs); const clipShare = this.options.defaults ? learnClipShare(runs, this.options.defaults) : undefined;
+      this.learned = learned; this.clipShare = clipShare;   // together, so that a failure in one does not leave half of what was learned
+    }
     catch (error) { try { this.options.onError?.(error); } catch { /* telling about it must not make it worse */ } }
     finally { this.loadedAt = this.now(); }
   }

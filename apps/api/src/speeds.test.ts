@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { MeasuredSpeeds } from './estimate.js';
-import { MIN_SAMPLES, MIN_VIDEO_SECONDS, SpeedBook, describeBasis, learnSpeeds, median, type FinishedRun } from './speeds.js';
+import type { MeasuredSpeeds, WorkDefaults } from './estimate.js';
+import { MIN_SAMPLES, MIN_VIDEO_SECONDS, SpeedBook, describeBasis, describeBasisFor, learnClipShare, learnSpeeds, median, type FinishedRun, type KnownSpeeds } from './speeds.js';
 
 /** A run of a ten-minute video (twenty windows of 30 s) that listened at 3.4 times the length of the windows, took the sound out at 0.02 and made 135 s of clip at 3.4 times their length. */
 const run = (extra: Partial<FinishedRun> = {}, timings: Record<string, number> = {}): FinishedRun => ({ videoSeconds: 600, clipSeconds: 135, framing: 'center', timings: { extracting_audio: 12_000, transcribing: 2_040_000, extracting_clips: 459_000, ...timings }, ...extra });
-const near = (actual: number | undefined, expected: number) => assert.ok(actual !== undefined && Math.abs(actual - expected) < 1e-9, `${actual} is not ${expected}`);
+const near = (actual: number | undefined, expected: number, message?: string) => assert.ok(actual !== undefined && Math.abs(actual - expected) < 1e-9, message ?? `${actual} is not ${expected}`);
 
 test('the middle of a list is what a speed is made of, and one wild run does not move it', () => {
   assert.equal(median([]), undefined);
@@ -73,7 +73,7 @@ test('times that cannot be right are not counted', () => {
 });
 
 /** A speed book over a list of finished jobs that can be changed, a clock that can be moved, and a count of how often the jobs were read. */
-function bookOver(initial: FinishedRun[], options: { refreshMs?: number } = {}) {
+function bookOver(initial: FinishedRun[], options: { refreshMs?: number; defaults?: WorkDefaults } = {}) {
   const state = { runs: initial, reads: 0, failWith: undefined as unknown, now: 1_000_000, errors: [] as unknown[] };
   const book = new SpeedBook(async () => { state.reads += 1; if (state.failWith) throw state.failWith; return state.runs; }, { now: () => state.now, onError: (error) => state.errors.push(error), ...options });
   return { book, state };
@@ -188,4 +188,99 @@ test('a reading that fails at once, before it could wait for anything, does not 
 test('being told about a failure cannot make the failure worse', async () => {
   const book = new SpeedBook(async () => { throw new Error('x'); }, { onError: () => { throw new Error('the one told cannot cope'); } });
   assert.deepEqual((await book.current()).speeds, {});
+});
+
+// ---- How long clips come out ----
+
+const defaults: WorkDefaults = { clipCount: 3, clipSeconds: { min: 20, max: 60 } };
+/** A run that made two clips of 52 s on average, with the server's own range of 20 to 60 s: four fifths of the way from the shortest to the longest. */
+const clipsOf = (extra: Partial<FinishedRun> = {}) => run({ clipCount: 2, clipLength: 'auto', clipSeconds: 104, ...extra });
+const three = (extra: Partial<FinishedRun> = {}) => [clipsOf(extra), clipsOf(extra), clipsOf(extra)];
+
+test('where the clips of the finished jobs came out between the shortest and the longest length allowed is the median of their shares of the range, so that jobs that chose different lengths can be put together', () => {
+  const learned = learnClipShare(three(), defaults);
+  near(learned?.value, 0.8); assert.equal(learned?.samples, 3);
+  // 52 s of 20 to 60, 27 s of 15 to 30, 54 s of 30 to 60 and 84 s of 60 to 90 are all four fifths of the way.
+  const mixed = learnClipShare([clipsOf(), clipsOf({ clipLength: 'short', clipSeconds: 54 }), clipsOf({ clipLength: 'medium', clipSeconds: 108 }), clipsOf({ clipLength: 'long', clipSeconds: 168 })], defaults);
+  near(mixed?.value, 0.8); assert.equal(mixed?.samples, 4);
+  // The middle one counts: 40 s is half way, 52 s four fifths, 60 s all the way.
+  near(learnClipShare([clipsOf({ clipSeconds: 80 }), clipsOf({ clipSeconds: 104 }), clipsOf({ clipSeconds: 120 })], defaults)?.value, 0.8);
+  near(learnClipShare([clipsOf({ clipSeconds: 80 }), clipsOf({ clipSeconds: 80 }), clipsOf({ clipSeconds: 120 })], defaults)?.value, 0.5);
+  near(learnClipShare([...three(), clipsOf({ clipSeconds: 40 })], defaults)?.value, 0.8, 'one job whose clips were the shortest there are does not move it');
+  // Where the clips are spread over several clips of a job it is their average that counts.
+  near(learnClipShare(three({ clipCount: 4, clipSeconds: 208 }), defaults)?.value, 0.8);
+});
+
+test('too few jobs say nothing about how long clips come out', () => {
+  assert.equal(learnClipShare([], defaults), undefined);
+  assert.equal(learnClipShare(three().slice(0, MIN_SAMPLES - 1), defaults), undefined);
+  assert.equal(learnClipShare(three().slice(0, MIN_SAMPLES), defaults)?.samples, MIN_SAMPLES);
+});
+
+test('a job that does not tell how many clips it made or which length was chosen, or whose clips say nothing, is left out, and is not counted', () => {
+  const cases: Array<[string, Partial<FinishedRun>]> = [['no count', { clipCount: undefined }], ['no length', { clipLength: undefined }], ['no clips', { clipCount: 0 }], ['no clip seconds', { clipSeconds: 0 }],
+    ['clip seconds below nothing', { clipSeconds: -5 }], ['clip seconds not a number', { clipSeconds: Number.NaN }], ['a length nobody knows', { clipLength: 'huge' }], ['a video whose length is not a number', { videoSeconds: Number.NaN }]];
+  for (const [why, extra] of cases) assert.equal(learnClipShare(three(extra), defaults), undefined, why);
+  assert.equal(learnClipShare([clipsOf(), clipsOf(), clipsOf({ clipCount: undefined })], defaults), undefined, 'two that tell are not enough');
+  assert.equal(learnClipShare([...three(), clipsOf({ clipCount: undefined })], defaults)?.samples, 3, 'and the one that does not tell is not counted');
+});
+
+test('a video too short for the clips to be as long as they please says nothing about how long they come out', () => {
+  // The longest clip of the server's own range is 60 s: the video has to be twice that.
+  assert.equal(learnClipShare(three({ videoSeconds: 119.9 }), defaults), undefined);
+  near(learnClipShare(three({ videoSeconds: 120 }), defaults)?.value, 0.8);
+  // For the length "short" (up to 30 s) a minute is enough, and for "long" (up to 90 s) three minutes are needed.
+  assert.equal(learnClipShare(three({ videoSeconds: 59, clipLength: 'short', clipSeconds: 54 }), defaults), undefined);
+  near(learnClipShare(three({ videoSeconds: 60, clipLength: 'short', clipSeconds: 54 }), defaults)?.value, 0.8);
+  assert.equal(learnClipShare(three({ videoSeconds: 179, clipLength: 'long', clipSeconds: 168 }), defaults), undefined);
+  near(learnClipShare(three({ videoSeconds: 180, clipLength: 'long', clipSeconds: 168 }), defaults)?.value, 0.8);
+});
+
+test('clips that came out longer than the longest length (the room left before and after the words) or shorter than the shortest count as the end of the range', () => {
+  near(learnClipShare(three({ clipSeconds: 130 }), defaults)?.value, 1);
+  near(learnClipShare(three({ clipSeconds: 30 }), defaults)?.value, 0);
+});
+
+test('a range with no width says nothing, but a job that chose a length of its own does not need the server\'s range', () => {
+  assert.equal(learnClipShare(three(), { clipCount: 3, clipSeconds: { min: 30, max: 30 } }), undefined);
+  assert.equal(learnClipShare(three(), { clipCount: 3, clipSeconds: { min: 40, max: 30 } }), undefined);
+  near(learnClipShare(three({ clipLength: 'short', clipSeconds: 54 }), { clipCount: 3, clipSeconds: { min: 30, max: 30 } })?.value, 0.8);
+});
+
+test('the speed book tells how long clips come out when it knows the defaults to measure them against and enough jobs say, and the key is missing otherwise', async () => {
+  const { book } = bookOver(three(), { defaults });
+  const known = await book.current();
+  near(known.clipShare?.value, 0.8); assert.equal(known.clipShare?.samples, 3);
+  near(known.speeds.listen, 3.4, 'what else was learned is learned as before');
+  const { book: without } = bookOver(three());
+  const unknown = await without.current();
+  assert.equal('clipShare' in unknown, false, 'not learned without the defaults'); near(unknown.speeds.listen, 3.4);
+  assert.equal('clipShare' in await bookOver(three().slice(0, 2), { defaults }).book.current(), false, 'not with too few jobs');
+  assert.deepEqual(await bookOver([], { defaults }).book.current(), { speeds: {}, sources: {} }, 'and a server that has learned nothing says nothing');
+});
+
+test('what the speed book learned of the lengths is replaced when the jobs are read again, forgotten when they say nothing, and kept when they cannot be read', async () => {
+  const { book, state } = bookOver(three(), { defaults, refreshMs: 1000 });
+  near((await book.current()).clipShare?.value, 0.8);
+  state.runs = three({ clipSeconds: 80 }); state.now += 1001;
+  near((await book.current()).clipShare?.value, 0.5, 'the new jobs say something else');
+  state.failWith = new Error('the database is not there'); state.now += 1001;
+  near((await book.current()).clipShare?.value, 0.5, 'the jobs could not be read: what was learned stays');
+  assert.equal(state.errors.length, 1);
+  state.failWith = undefined; state.runs = []; state.now += 1001;
+  assert.equal('clipShare' in await book.current(), false, 'no jobs, nothing to go by');
+});
+
+test('what a time rests on is told in words; a time that does not rest on a learned speed of listening says what it rests on instead', () => {
+  const learnedAll: KnownSpeeds = { speeds: { listen: 3.4, render: 3.2 }, sources: { listen: { kind: 'learned', samples: 4 }, render: { kind: 'learned', samples: 4 } } };
+  assert.equal(describeBasisFor(learnedAll, 'learned'), 'how long this server took for its last 4 videos');
+  assert.equal(describeBasisFor(learnedAll, 'learned'), describeBasis(learnedAll));
+  const measured: KnownSpeeds = { speeds: { render: 3.2 }, sources: { render: { kind: 'measured' } } };
+  assert.equal(describeBasisFor(measured, 'own pace'), 'how fast the listening is going right now, and a test this server made when it started, of how long a clip takes');
+  assert.equal(describeBasisFor(measured, 'clips only'), 'a test this server made when it started, of how long a clip takes');
+  assert.equal(describeBasisFor(measured, 'learned'), undefined, 'no speed of listening is learned, so the usual kind has nothing to say');
+  const learnedClips: KnownSpeeds = { speeds: { render: 3.2 }, sources: { render: { kind: 'learned', samples: 5 } } };
+  assert.equal(describeBasisFor(learnedClips, 'own pace'), 'how fast the listening is going right now, and how long this server took to make the clips of its last 5 videos');
+  assert.equal(describeBasisFor(learnedClips, 'clips only'), 'how long this server took to make the clips of its last 5 videos');
+  for (const resting of ['own pace', 'clips only'] as const) assert.equal(describeBasisFor({ speeds: {}, sources: {} }, resting), undefined, `${resting}: without the speed of making a clip there is nothing to say`);
 });
