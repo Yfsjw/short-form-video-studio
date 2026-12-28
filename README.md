@@ -223,6 +223,7 @@ All configuration comes from environment variables; see [`.env.example`](.env.ex
 | `TRANSCRIPTION_ENGINE` | `whisper_cpp` (default, runs on this machine) or `openai_compatible` (a hosted service, see [Faster speech recognition](#faster-speech-recognition-with-a-hosted-service-optional)). |
 | `TRANSCRIPTION_API_URL`, `TRANSCRIPTION_API_KEY`, `TRANSCRIPTION_API_MODEL` | Only for `openai_compatible`: the service's base address (ending in `/v1`), its key (never logged, never shown in a message) and the model (default `whisper-1`). The address and key are required when that engine is chosen. |
 | `TRANSCRIPTION_CHUNK_SECONDS`, `TRANSCRIPTION_API_CONCURRENCY`, `TRANSCRIPTION_API_TIMEOUT_MS` | Only for `openai_compatible`: about how many seconds of audio go in one request (default 600), how many requests run at once (default 3) and the time limit of one request (default 300000 ms). |
+| `ADMIN_CODE` (at least 12 characters), `CODE_CONTACT` | Off by default. Setting `ADMIN_CODE` turns on [paid codes](#paid-codes-optional); `CODE_CONTACT` is the text that tells people how to get one. |
 | `TRANSCRIPT_CACHE_DAYS` | How many days the transcript of a sound is kept after it was last used, so that the same video is not listened to twice (0–365, default 30; `0` keeps nothing and clears what was kept the next time the server starts). See [Not listening twice](#not-listening-twice). |
 | `CLIP_RETENTION_DAYS` | How many days after a job has finished the server deletes it with everything made from it: the clips and captions in storage, the transcript and the record (0–3650, default `0` = never: clips stay until a person deletes them). Above 0, every finished job that is already older than that is deleted too, about a minute after the server starts. See [Keeping and deleting clips](#keeping-and-deleting-clips). |
 | `CLIP_MAX_CANDIDATES` | Highest-ranked candidates rendered per job (default 3). |
@@ -796,6 +797,18 @@ A video is limited by its size, not by the clock. Three things decide whether on
 A video of exactly `MAX_UPLOAD_BYTES` is taken, and one byte more is refused with nothing left behind. CI runs the same tests at 192 MiB, which is enough to fail a program that holds a video in memory (a version that did was tried: it failed).
 
 **Not proven.** Whether Render's front door lets an upload of hundreds of MB, or of a GB, through (its documentation names no limit on a request body; one report of a refusal at about 2000 MB, in 2025, was found; only a real big upload to the live service will tell); how big the disk of the free instance is (the start-up log line above will say); the real R2 service at this size; a phone that locks its screen halfway; and how much memory whisper.cpp needs for long audio (about 100 kB for each second of sound by the arithmetic of its source, on top of the model; not measured). Turning a big upload away before it is read also means that a browser that is still sending may show the words only after it has finished sending, or show a broken connection: the line on the upload page is the first place a person is told.
+
+### Paid codes (optional)
+
+For selling by hand, without accounts or a payment provider. Set `ADMIN_CODE` in the host's environment (a long secret only the owner knows).
+
+- At `/admin` the owner makes a code with a number of minutes (shown once; only its hash is kept), lists codes, adds or takes away minutes, and switches a code off.
+- A video is taken only with a code. It costs its length, a started minute counting as a whole one; `/balance` shows what is left.
+- The minutes come back when a job fails without a single clip, including one the customer stopped before any clip was made.
+- Fetching from a link (`/api/youtube`) is closed while codes are on.
+- Pages about a video are still reachable by whoever has their address: a code pays for making clips, it does not lock them.
+
+Not covered: a server that stops between taking the minutes and recording the job loses that charge (top the code up by hand), and a video is read in full before its code is looked at.
 
 ### The access code (optional)
 

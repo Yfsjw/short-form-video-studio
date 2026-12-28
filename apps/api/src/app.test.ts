@@ -2401,3 +2401,77 @@ test('the real disk is asked, not only a stand-in: a video that says it is bigge
     socket.destroy();
   } finally { await server.stop(); await dropSchema(schema); }
 });
+
+const ADMIN_CODE = 'owner-code-for-tests';
+const post = (base: string, route: string, fields: Record<string, string>) => fetch(`${base}${route}`, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(fields) });
+const admin_ = (base: string, fields: Record<string, string>) => post(base, '/admin', { adminCode: ADMIN_CODE, ...fields });
+async function makeCode(base: string, minutes: number): Promise<string> {
+  const response = await admin_(base, { action: 'create', minutes: String(minutes), note: '<b>customer</b>' });
+  assert.equal(response.status, 200);
+  return /[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/.exec(await response.text())![0];
+}
+const minutesLeft = async (base: string, code: string) => Number(/has (\d+) minute/.exec(await (await post(base, '/balance', { customerCode: code })).text())![1]);
+
+test('without ADMIN_CODE there are no code pages and a video needs no code', async () => {
+  const schema = schemaName('nocodes'); const server = await start({ schema });
+  try {
+    for (const path of ['/admin', '/balance']) assert.equal((await fetch(`${server.base}${path}`)).status, 404, path);
+    assert.doesNotMatch(await (await fetch(`${server.base}/upload`)).text(), /customerCode/);
+  } finally { await server.stop(); await dropSchema(schema); }
+});
+
+test('with paid codes a video is taken only with a code that has minutes, which it costs', needsFfmpeg, async () => {
+  const schema = schemaName('codes'); const server = await start({ schema, env: { ADMIN_CODE, CODE_CONTACT: 'me@example.test' }, extra: { accessFailureDelayMs: 0 } });
+  try {
+    assert.match(await (await fetch(`${server.base}/upload`)).text(), /name="customerCode"[\s\S]*me@example\.test/);
+    assert.equal((await post(server.base, '/admin', { adminCode: 'wrong-code-entirely', action: 'create', minutes: '5' })).status, 403);
+    for (const minutes of ['0', '1.5', '100001', 'many']) assert.equal((await admin_(server.base, { action: 'create', minutes })).status, 400, minutes);
+    const code = await makeCode(server.base, 1);
+    const listed = await (await admin_(server.base, { action: 'list' })).text();
+    assert.ok(listed.includes(`…${code.slice(-4)}`) && !listed.includes(code), 'the list shows the end of a code, never the code');
+    assert.ok(listed.includes('&lt;b&gt;customer') && !listed.includes('<b>customer'));
+    const video = await readFile(sampleVideo);
+    const send = (fields: Record<string, string>) => uploadWith(server.base, '/api/jobs', video, fields);
+    for (const fields of [{}, { customerCode: 'AAAA-AAAA-AAAA' }] as Record<string, string>[]) assert.equal((await send(fields)).status, 403);
+    assert.equal(await minutesLeft(server.base, code), 1);
+    const paid = await send({ customerCode: code.toLowerCase() });
+    assert.equal(paid.status, 202);
+    const finished = await waitForJob(server.base, ((await paid.json()) as { job: { id: string } }).job.id);
+    assert.equal(finished.job.status, 'completed');
+    assert.equal(await minutesLeft(server.base, code), 0, 'a video that gave clips is paid for');
+    const again = await send({ customerCode: code });
+    assert.equal(again.status, 402);
+    assert.equal(((await again.json()) as { error: { code: string } }).error.code, 'NOT_ENOUGH_MINUTES');
+    await untilSettled(server);
+    assert.deepEqual(await readdir(server.dirs.UPLOAD_DIR), [], 'nothing of a refused video is kept');
+
+    // Adding minutes, and switching the code off.
+    assert.match(await (await admin_(server.base, { action: 'change', id: '1', addMinutes: '3' })).text(), /Code 1 has 3 minutes left\./);
+    await admin_(server.base, { action: 'change', id: '1', addMinutes: '', disabled: 'on' });
+    assert.equal((await send({ customerCode: code })).status, 403);
+    assert.equal((await admin_(server.base, { action: 'change', id: '99', addMinutes: '1' })).status, 404);
+  } finally { await server.stop(); await dropSchema(schema); }
+});
+
+test('the minutes of a video that failed without a clip come back, once, also when it is deleted before anyone looks', needsFfmpeg, async () => {
+  const schema = schemaName('refund'); const broken: TranscriptionEngine = { ...talk, transcribe: async () => { throw new Error('no speech today'); } };
+  const server = await start({ schema, transcriber: broken, env: { ADMIN_CODE }, extra: { accessFailureDelayMs: 0 } });
+  try {
+    const code = await makeCode(server.base, 5);
+    const video = await readFile(sampleVideo);
+    const failOne = async () => {
+      const response = await uploadWith(server.base, '/api/jobs', video, { customerCode: code });
+      assert.equal(response.status, 202);
+      const id = ((await response.json()) as { job: { id: string } }).job.id;
+      assert.equal((await waitForJob(server.base, id)).job.status, 'failed');
+      await untilSettled(server);
+      return id;
+    };
+    await failOne();
+    assert.equal(await minutesLeft(server.base, code), 5);
+    assert.equal(await minutesLeft(server.base, code), 5, 'and only once');
+    const id = await failOne();
+    assert.equal((await fetch(`${server.base}/api/jobs/${id}`, { method: 'DELETE' })).status, 204);
+    assert.equal(await minutesLeft(server.base, code), 5);
+  } finally { await server.stop(); await dropSchema(schema); }
+});

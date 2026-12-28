@@ -28,7 +28,7 @@ const STYLE = `
   label.field{display:block;margin:0 0 14px}
   .label{display:block;font-weight:600;margin:0 0 4px}
   .hint,.muted{color:var(--muted);font-size:.9rem}
-  input[type=file],input[type=password],select{width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);font:inherit}
+  input[type=file],input[type=password],input[type=text],input[type=number],select{width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);font:inherit}
   details{margin:4px 0 16px}
   summary{cursor:pointer;font-weight:600;padding:6px 0}
   details[open] summary{margin-bottom:10px}
@@ -80,6 +80,8 @@ export interface UploadPageInfo {
   defaultClipSeconds: { min: number; max: number };
   /** The configured clip size; the "fast" choice is derived from it. */
   clipSize: { width: number; height: number };
+  /** Set when a video needs a customer code with minutes (ADMIN_CODE). */
+  paid?: { contact?: string };
   /** Whether this server can follow a face (FACE_FRAMING_ENABLED); the choice is only offered when it can. */
   faceFraming: boolean;
   /** CLIP_RETENTION_DAYS: how many days clips are kept (nothing is said when they are kept until a person deletes them). */
@@ -152,6 +154,7 @@ export function renderUploadPage(info: UploadPageInfo): string {
 <p class="lead">It is turned into short clips with captions (vertical, unless you choose another shape under Options). The next page shows your clips as soon as they are ready.</p>
 ${info.now ? serverNowCard(info.now, info.maxUploadMb) : ''}
 <form class="card" action="/upload" method="post" enctype="multipart/form-data">
+  ${info.paid ? `<label class="field"><span class="label">Your code</span><input name="customerCode" type="password" autocomplete="off" required><span class="hint">A video costs its length in minutes. <a href="/balance">See how many you have left</a>.${info.paid.contact ? ` To get a code: ${escapeHtml(info.paid.contact)}` : ''}</span></label>` : ''}
   <label class="field"><span class="label">Video</span><input name="video" type="file" accept="video/*" required></label>
   <details>
     <summary>Options</summary>

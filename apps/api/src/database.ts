@@ -8,6 +8,13 @@ import { parseCachedSegments, serializeSegments } from './transcript-cache.js';
 import { parseStoredWords } from './words.js';
 
 const CREATE_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS customer_codes (
+    id SERIAL PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, ending TEXT NOT NULL, note TEXT NOT NULL,
+    minutes_total INTEGER NOT NULL, minutes_left INTEGER NOT NULL, disabled BOOLEAN NOT NULL DEFAULT false, created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS code_charges (
+    job_id TEXT PRIMARY KEY, code_id INTEGER NOT NULL, minutes INTEGER NOT NULL, settled BOOLEAN NOT NULL DEFAULT false, created_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS video_jobs (
     id TEXT PRIMARY KEY, original_filename TEXT NOT NULL, stored_filename TEXT NOT NULL,
     mime_type TEXT NOT NULL, size_bytes BIGINT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL,
@@ -90,6 +97,21 @@ async function ensureSchema(run: SqlRunner) {
   }
 }
 
+/** A customer's code as it is kept: never the code itself, only its hash and its last characters to tell codes apart. */
+export interface CustomerCode { id: number; ending: string; note: string; minutesTotal: number; minutesLeft: number; disabled: boolean; createdAt: string; }
+
+/** Gives back what was taken for videos that failed without a single clip. Safe to run at any time and any number of times. `$1`: one job, or null for all. */
+const SETTLE_SQL = `
+  WITH due AS (
+    UPDATE code_charges c SET settled = true FROM video_jobs j
+    WHERE NOT c.settled AND j.id = c.job_id AND j.status = 'failed' AND ($1::text IS NULL OR j.id = $1)
+      AND NOT EXISTS (SELECT 1 FROM generated_clips g WHERE g.job_id = j.id AND g.status = 'completed')
+    RETURNING c.code_id, c.minutes
+  ), sums AS (SELECT code_id, SUM(minutes)::int AS minutes FROM due GROUP BY code_id)
+  UPDATE customer_codes k SET minutes_left = k.minutes_left + sums.minutes FROM sums WHERE k.id = sums.code_id`;
+
+const toCustomerCode = (row: Record<string, any>): CustomerCode => ({ id: row.id, ending: row.ending, note: row.note, minutesTotal: row.minutes_total, minutesLeft: row.minutes_left, disabled: row.disabled, createdAt: row.created_at });
+
 /**
  * Postgres-backed store (previously SQLite, which lived on Render's ephemeral local disk
  * and was wiped every time the free-tier service slept/restarted -- see the "external
@@ -133,6 +155,44 @@ export class StudioDatabase {
       await ensureSchema((sql) => pool.query(sql));
     }
     return new StudioDatabase(pool, schema);
+  }
+
+  async createCustomerCode(codeHash: string, ending: string, note: string, minutes: number): Promise<CustomerCode> {
+    const result = await this.pool.query('INSERT INTO customer_codes (code_hash, ending, note, minutes_total, minutes_left, created_at) VALUES ($1,$2,$3,$4,$4,$5) RETURNING *', [codeHash, ending, note, minutes, new Date().toISOString()]);
+    return toCustomerCode(result.rows[0]);
+  }
+
+  async findCustomerCode(codeHash: string): Promise<CustomerCode | undefined> {
+    await this.pool.query(SETTLE_SQL, [null]);
+    const result = await this.pool.query('SELECT * FROM customer_codes WHERE code_hash = $1', [codeHash]);
+    return result.rows[0] ? toCustomerCode(result.rows[0]) : undefined;
+  }
+
+  async listCustomerCodes(): Promise<CustomerCode[]> {
+    await this.pool.query(SETTLE_SQL, [null]);
+    const result = await this.pool.query('SELECT * FROM customer_codes ORDER BY id DESC LIMIT 500');
+    return result.rows.map(toCustomerCode);
+  }
+
+  /** Adds minutes (or takes some away, never below none) and switches a code off or on. Nothing when there is no such code. */
+  async changeCustomerCode(id: number, addMinutes: number, disabled: boolean): Promise<CustomerCode | undefined> {
+    const result = await this.pool.query('UPDATE customer_codes SET minutes_total = GREATEST(0, minutes_total + $2), minutes_left = GREATEST(0, minutes_left + $2), disabled = $3 WHERE id = $1 RETURNING *', [id, addMinutes, disabled]);
+    return result.rows[0] ? toCustomerCode(result.rows[0]) : undefined;
+  }
+
+  /** Takes the minutes of a job from a code, in one statement, so that two videos sent at once cannot spend the same minutes. False when there are not enough (or the code is off). */
+  async chargeCustomerCode(codeId: number, jobId: string, minutes: number): Promise<boolean> {
+    const result = await this.pool.query(`
+      WITH paid AS (UPDATE customer_codes SET minutes_left = minutes_left - $3 WHERE id = $1 AND NOT disabled AND minutes_left >= $3 RETURNING id)
+      INSERT INTO code_charges (job_id, code_id, minutes, created_at) SELECT $2, id, $3, $4 FROM paid`, [codeId, jobId, minutes, new Date().toISOString()]);
+    return result.rowCount === 1;
+  }
+
+  /** Gives back the minutes of a job that was never made. */
+  async cancelCharge(jobId: string): Promise<void> {
+    await this.pool.query(`
+      WITH due AS (UPDATE code_charges SET settled = true WHERE job_id = $1 AND NOT settled RETURNING code_id, minutes)
+      UPDATE customer_codes k SET minutes_left = k.minutes_left + due.minutes FROM due WHERE k.id = due.code_id`, [jobId]);
   }
 
   async createJob(job: NewVideoJob) {
@@ -349,6 +409,9 @@ export class StudioDatabase {
       const found = await client.query(`SELECT audio_sha256 FROM video_jobs WHERE id = $1 AND status IN ('completed', 'failed') FOR UPDATE`, [jobId]);
       if (found.rowCount !== 1) return;
       const audio: string | null = found.rows[0].audio_sha256;
+      // What is owed back for this job is given before what shows that it is owed is deleted; after this the charge is closed.
+      await client.query(SETTLE_SQL, [jobId]);
+      await client.query('UPDATE code_charges SET settled = true WHERE job_id = $1', [jobId]);
       await client.query('DELETE FROM generated_clips WHERE job_id = $1', [jobId]);
       await client.query('DELETE FROM transcript_segments WHERE job_id = $1', [jobId]);
       await client.query('DELETE FROM highlight_candidates WHERE job_id = $1', [jobId]);

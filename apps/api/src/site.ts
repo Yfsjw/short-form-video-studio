@@ -11,6 +11,8 @@ export interface SiteInfo {
   hostedSpeech: boolean;
   /** Whether this server asks for an access code. */
   codeRequired: boolean;
+  /** Set when a video needs a customer code with minutes. */
+  paid?: { contact?: string };
 }
 
 const days = (count: number) => `${count} day${count === 1 ? '' : 's'}`;
@@ -23,6 +25,7 @@ export function renderHomePage(info: SiteInfo): string {
 <p class="lead">Upload a talk, a podcast, an interview or a lesson. You get short clips ready for Shorts, Reels and TikTok. It works from a phone, with nothing to install.</p>
 <p><a class="btn" href="/upload">Upload a video</a></p>
 ${info.codeRequired ? '<p class="muted">You need an access code to use it.</p>' : ''}
+${info.paid ? card('Codes and minutes', `A video costs its length in minutes, taken from your code; they come back if no clip could be made.${info.paid.contact ? ` To get a code: ${info.paid.contact}` : ''}`) + '<p><a href="/balance">See how many minutes you have left</a></p>' : ''}
 ${card('1. Upload', `One video of up to ${info.maxUploadMb} MB (MP4, MOV, MKV, WebM, AVI or M4V), with speech in English.`)}
 ${card('2. Wait', 'The speech is turned into text, the strongest moments are picked from what is said, and each clip is cut and captioned. This server is small, so it can take several times as long as the video.')}
 ${card('3. Download', 'Watch each clip on the page and download the ones you want. Choose the number of clips, their length, the shape and the look of the captions before you upload.')}
@@ -39,6 +42,7 @@ ${card('Clips, transcript and job record', `${info.retentionDays ? `Clips are de
 ${info.transcriptDays > 0 ? card('Transcripts kept for reuse', `So that the same sound is not listened to twice, its transcript may be kept for ${days(info.transcriptDays)} after it was last used.`) : ''}
 ${card('Who can see your clips', 'There are no user accounts. Anyone who has the address of your video’s page can see, download and delete its clips, so share that address only with people you trust.')}
 ${card('Who else handles the data', `The service runs on Render, files are stored with Cloudflare R2, and records with Neon.${info.hostedSpeech ? ' The sound of your video is sent to an outside speech-recognition service to be turned into text.' : ''}`)}
+${info.paid ? card('Codes', 'For a customer code the service keeps a fingerprint of it (not the code), its last four characters, a note about who it is for, and its minutes.') : ''}
 ${card('Logs and cookies', 'The server logs requests, including your network address, to find faults and stop abuse. There is no advertising or analytics tracking.' + (info.codeRequired ? ' One cookie remembers that you gave the access code.' : ''))}
 ${footer}`);
 }

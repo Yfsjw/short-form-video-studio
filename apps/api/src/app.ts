@@ -31,6 +31,7 @@ import { installAccessGate } from './access-http.js';
 import { parseJobOptions } from './options.js';
 import { declaredSize, describeDisk, readDiskSpace, roomFor, roomWords, type DiskSpace } from './disk.js';
 import { stallGuard } from './http-limits.js';
+import { installCustomerCodes } from './credits.js';
 import { renderHomePage, renderPrivacyPage, renderTermsPage } from './site.js';
 import { escapeHtml, keptFor, renderDeleteConfirmPage, renderDeletedPage, renderJobPage, renderMessagePage, renderStopConfirmPage, renderUploadPage, type ServerNow } from './pages.js';
 import { JobEraser, RetentionSweeper, type RetentionOptions } from './retention.js';
@@ -352,8 +353,9 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   });
   app.use(express.json({ limit: '32kb' }));
 
+  const codes = installCustomerCodes(app, { db, adminCode: config.ADMIN_CODE, logger, failureDelayMs: overrides.accessFailureDelayMs ?? 400 });
   // The pages about the service: what it does, what is kept, and the rules of use. The bare address is what people open first.
-  const siteInfo = { maxUploadMb, retentionDays: config.CLIP_RETENTION_DAYS || undefined, transcriptDays: config.TRANSCRIPT_CACHE_DAYS, hostedSpeech: config.TRANSCRIPTION_ENGINE === 'openai_compatible', codeRequired: accessGate.enabled };
+  const siteInfo = { maxUploadMb, retentionDays: config.CLIP_RETENTION_DAYS || undefined, transcriptDays: config.TRANSCRIPT_CACHE_DAYS, hostedSpeech: config.TRANSCRIPTION_ENGINE === 'openai_compatible', codeRequired: accessGate.enabled, ...(codes.enabled ? { paid: { contact: config.CODE_CONTACT } } : {}) };
   app.get('/', (_req, res) => res.type('html').send(renderHomePage(siteInfo)));
   app.get('/privacy', (_req, res) => res.type('html').send(renderPrivacyPage(siteInfo)));
   app.get('/terms', (_req, res) => res.type('html').send(renderTermsPage(siteInfo)));
@@ -362,7 +364,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   app.get(['/upload', '/test-upload'], async (_req, res) => {
     // How busy the server is (and what it turns away) is told before a person picks a video; best effort, the page is the same without it.
     const now = await serverNow().catch((error: unknown) => { logger.warn({ err: error }, 'Could not work out how busy the server is'); return undefined; });
-    res.type('html').send(renderUploadPage({ ...(now ? { now } : {}), maxUploadMb, defaultClipCount: config.CLIP_MAX_CANDIDATES, retentionDays: config.CLIP_RETENTION_DAYS || undefined, defaultClipSeconds: { min: config.HIGHLIGHT_MIN_DURATION_SECONDS, max: config.HIGHLIGHT_MAX_DURATION_SECONDS }, clipSize: { width: config.CLIP_VERTICAL_WIDTH, height: config.CLIP_VERTICAL_HEIGHT }, faceFraming: framer !== undefined }));
+    res.type('html').send(renderUploadPage({ ...(now ? { now } : {}), ...(codes.enabled ? { paid: { contact: config.CODE_CONTACT } } : {}), maxUploadMb, defaultClipCount: config.CLIP_MAX_CANDIDATES, retentionDays: config.CLIP_RETENTION_DAYS || undefined, defaultClipSeconds: { min: config.HIGHLIGHT_MIN_DURATION_SECONDS, max: config.HIGHLIGHT_MAX_DURATION_SECONDS }, clipSize: { width: config.CLIP_VERTICAL_WIDTH, height: config.CLIP_VERTICAL_HEIGHT }, faceFraming: framer !== undefined }));
   });
 
   app.post(['/upload', '/test-upload'], roomGuard(roomPage), (req, res, next) => {
@@ -381,9 +383,12 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
         if (!options.ok) { await discardUpload(req.file.filename); return res.status(400).type('html').send(renderMessagePage('Upload failed', options.message)); }
         const arrival = await lookAtArrival(req.file.filename, req.log);
         if (arrival.refusal) { await discardUpload(req.file.filename); req.log.info({ code: arrival.refusal.code, videoSeconds: arrival.seen.durationSeconds }, 'A video was turned away'); return refusalPage(res, arrival.refusal); }
+        const id = randomUUID();
+        const unpaid = await codes.charge(req, id, arrival.seen.durationSeconds);
+        if (unpaid) { await discardUpload(req.file.filename); return res.status(unpaid.status).type('html').send(renderMessagePage('Upload failed', unpaid.message)); }
         const now = new Date().toISOString();
-        const job: NewVideoJob = { id: randomUUID(), originalFilename: req.file.originalname, storedFilename: req.file.filename, mimeType: req.file.mimetype, sizeBytes: req.file.size, status: 'queued', stage: 'queued', errorMessage: null, ...arrival.seen, createdAt: now, updatedAt: now, options: options.options };
-        try { await db.createJob(job); } catch (error) { await discardUpload(req.file.filename); throw error; }
+        const job: NewVideoJob = { id, originalFilename: req.file.originalname, storedFilename: req.file.filename, mimeType: req.file.mimetype, sizeBytes: req.file.size, status: 'queued', stage: 'queued', errorMessage: null, ...arrival.seen, createdAt: now, updatedAt: now, options: options.options };
+        try { await db.createJob(job); } catch (error) { await discardUpload(req.file.filename); await codes.cancel(id); throw error; }
         pipeline.enqueue(job.id);
         // Straight to the page that follows the job, instead of a confirmation page with a link to tap.
         res.redirect(303, `/jobs/${job.id}`);
@@ -398,6 +403,8 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'short-form-video-studio', storage: storageStatus, access: { codeRequired: accessGate.enabled }, toolchain: config.TOOLCHAIN_CHECK_ENABLED ? toolchain.status : { state: 'disabled', checkedAt: null, failed: [] } }));
   app.post('/api/youtube', async (req, res, next) => {
     try {
+      // A video fetched from a link has no code to pay with, so this way in is closed where codes are required.
+      if (codes.enabled) return res.status(403).json({ error: { code: 'NOT_AVAILABLE_WITH_CODES', message: 'Upload the video file with your code.' } });
       if (!config.COBALT_API_URL) return res.status(503).json({ error: { code: 'YOUTUBE_INGESTION_NOT_CONFIGURED', message: 'YouTube ingestion is not configured on this deployment.' } });
       const youtubeUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
       if (!youtubeUrl) return res.status(400).json({ error: { code: 'YOUTUBE_URL_REQUIRED', message: 'Provide a YouTube URL in the “url” field.' } });
@@ -426,9 +433,12 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
       if (!options.ok) { await discardUpload(req.file.filename); return res.status(400).json({ error: { code: 'INVALID_OPTIONS', message: options.message } }); }
       const arrival = await lookAtArrival(req.file.filename, req.log);
       if (arrival.refusal) { await discardUpload(req.file.filename); req.log.info({ code: arrival.refusal.code, videoSeconds: arrival.seen.durationSeconds }, 'A video was turned away'); return refusalJson(res, arrival.refusal); }
+      const id = randomUUID();
+      const unpaid = await codes.charge(req, id, arrival.seen.durationSeconds);
+      if (unpaid) { await discardUpload(req.file.filename); return res.status(unpaid.status).json({ error: { code: unpaid.code, message: unpaid.message } }); }
       const now = new Date().toISOString();
-      const job: NewVideoJob = { id: randomUUID(), originalFilename: req.file.originalname, storedFilename: req.file.filename, mimeType: req.file.mimetype, sizeBytes: req.file.size, status: 'queued', stage: 'queued', errorMessage: null, ...arrival.seen, createdAt: now, updatedAt: now, options: options.options };
-      try { await db.createJob(job); } catch (error) { await discardUpload(req.file.filename); throw error; }
+      const job: NewVideoJob = { id, originalFilename: req.file.originalname, storedFilename: req.file.filename, mimeType: req.file.mimetype, sizeBytes: req.file.size, status: 'queued', stage: 'queued', errorMessage: null, ...arrival.seen, createdAt: now, updatedAt: now, options: options.options };
+      try { await db.createJob(job); } catch (error) { await discardUpload(req.file.filename); await codes.cancel(id); throw error; }
       pipeline.enqueue(job.id);
       res.status(202).json({ job });
     } catch (error) { next(error); }

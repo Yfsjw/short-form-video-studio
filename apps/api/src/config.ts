@@ -61,6 +61,10 @@ const schema = z.object({
   // true = the start-up check also lets whisper.cpp listen to a short recording of speech and renders a few seconds at the size of real clips, to learn what this machine really does.
   TOOLCHAIN_REAL_SAMPLES: envFlag(true),
   /** One shared code that everybody must give to use the service. Unset (or blank) means the service is open. Never shown or logged. */
+  // Setting ADMIN_CODE turns on paid codes: a video is taken only with a customer code that has minutes left; codes are made at /admin.
+  ADMIN_CODE: z.string().optional().transform((value) => value?.trim() || undefined).refine((value) => value === undefined || value.length >= 12, { message: 'must be at least 12 characters long' }),
+  // Shown to people who need a code: how to get one (an e-mail address, a page, a handle).
+  CODE_CONTACT: z.string().optional().transform((value) => value?.trim() || undefined).refine((value) => value === undefined || value.length <= 200, { message: 'must be at most 200 characters long' }),
   ACCESS_CODE: z.string().optional().transform((value) => value?.trim() || undefined).refine((value) => value === undefined || value.length >= 8, { message: 'must be at least 8 characters long' }),
   CLIP_MAX_CANDIDATES: z.coerce.number().int().positive().default(3),
   CLIP_VIDEO_CODEC: z.string().default('libx264'),
