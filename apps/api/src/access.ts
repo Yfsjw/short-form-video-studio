@@ -70,7 +70,7 @@ export function readCookie(header: string | undefined, name: string): string | u
  * two slashes or a backslash (browsers read those as another site), anything with a control character (browsers drop tabs and
  * line breaks inside an address) and the login page itself all fall back to the upload page.
  */
-export function safeNextPath(value: unknown, fallback = '/test-upload'): string {
+export function safeNextPath(value: unknown, fallback = '/upload'): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 300) return fallback;
   if (value[0] !== '/' || value[1] === '/' || value[1] === '\\') return fallback;
   if (/[\u0000-\u001f\u007f]/.test(value)) return fallback;

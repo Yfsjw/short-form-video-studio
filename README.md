@@ -21,7 +21,7 @@ upload ─► job row (Postgres) ─► video copied to Cloudflare R2 ─► ffp
 | File storage | Cloudflare R2 (S3 API). The uploaded video is kept there while a job is unfinished; finished clips are served from there through short-lived signed links. |
 | Speech | `whisper.cpp` on the CPU (`ggml-base.en`, English). |
 | Video | `ffprobe` / `ffmpeg`. |
-| Pages | The service serves two small phone-friendly pages itself, with no JavaScript: `/test-upload` (upload form with a few options) and `/jobs/<id>` (a progress bar and a red "Stop this video" link while the job runs; the clips playable on the page, each with a download button, once it is done). An upload leads straight to its `/jobs/<id>` page. `apps/web` is a separate React client that is **not** part of the current deployment. |
+| Pages | The service serves small phone-friendly pages itself, with no JavaScript: `/` (what the service does), `/privacy`, `/terms`, `/upload` (upload form with a few options; `/test-upload` still works) and `/jobs/<id>` (a progress bar and a red "Stop this video" link while the job runs; the clips playable on the page, each with a download button, once it is done). An upload leads straight to its `/jobs/<id>` page. `apps/web` is a separate React client that is **not** part of the current deployment. |
 
 ## Durability and recovery
 
@@ -165,7 +165,7 @@ set -a; . ./.env; set +a # the server reads real environment variables; it does 
 npm run dev
 ```
 
-The API listens on `http://localhost:3001`; open `/test-upload` to upload a video. Without R2 settings the server starts in a
+The API listens on `http://localhost:3001`; open `/upload` to upload a video. Without R2 settings the server starts in a
 clearly labelled **local-only** mode (`/api/health` says `"backend": "local-only"` and the log carries a warning): videos and
 clips stay on the local disk and are lost if that disk is.
 
@@ -253,7 +253,7 @@ All configuration comes from environment variables; see [`.env.example`](.env.ex
 - `POST /api/jobs/:id/stop` — stops a job that is being worked on: `202` `{ "stopping": true }` when it is being stopped (asking again while it is under way gives the same answer); `404` `JOB_NOT_FOUND`; `409` `JOB_ALREADY_OVER` when the job is finished or failed already; `409` `JOB_NOT_RUNNING` when this server is not working on it at this moment (it is waiting to start again after a restart, or another process has it: try again in a minute). The job then ends as `failed` in the stage `stopped`. See [Stopping a video](#stopping-a-video).
 - `GET /api/health` — `{ status, service, storage: { backend: "r2" | "local-only", selfTest, checkedAt }, access: { codeRequired }, toolchain: { state, checkedAt, failed } }`. Always open, even when an access code is set. `toolchain` is the result of the [start-up check of the video tools](#start-up-check-of-the-video-tools): `state` is `pending`, `running`, `passed`, `failed`, `skipped` or `disabled`, and `failed` names the checks that failed (never versions or paths).
 - `GET /login`, `POST /login` (form field `code`, optional `next`), `GET /logout` — the way in when `ACCESS_CODE` is set; without it `/login` just sends the person on. With a code set, every other route answers `401` `ACCESS_CODE_REQUIRED` (under `/api/`) or sends the browser to `/login` until the code is given.
-- `GET /test-upload`, `POST /test-upload`, `GET /jobs/:id`, `GET /jobs/:id/delete`, `POST /jobs/:id/delete`, `GET /jobs/:id/stop`, `POST /jobs/:id/stop` — the built-in phone-friendly pages (the last four ask once more and then delete or stop, with a plain form). `GET /` redirects to `/test-upload`.
+- `GET /`, `GET /privacy`, `GET /terms`, `GET /upload`, `POST /upload` (also at `/test-upload`), `GET /jobs/:id`, `GET /jobs/:id/delete`, `POST /jobs/:id/delete`, `GET /jobs/:id/stop`, `POST /jobs/:id/stop` — the built-in phone-friendly pages (the last four ask once more and then delete or stop, with a plain form). `GET /` redirects to `/test-upload`.
 
 ### Job options
 

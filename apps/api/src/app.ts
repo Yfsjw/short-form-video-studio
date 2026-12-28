@@ -31,6 +31,7 @@ import { installAccessGate } from './access-http.js';
 import { parseJobOptions } from './options.js';
 import { declaredSize, describeDisk, readDiskSpace, roomFor, roomWords, type DiskSpace } from './disk.js';
 import { stallGuard } from './http-limits.js';
+import { renderHomePage, renderPrivacyPage, renderTermsPage } from './site.js';
 import { escapeHtml, keptFor, renderDeleteConfirmPage, renderDeletedPage, renderJobPage, renderMessagePage, renderStopConfirmPage, renderUploadPage, type ServerNow } from './pages.js';
 import { JobEraser, RetentionSweeper, type RetentionOptions } from './retention.js';
 import { PlainFailure, onlyVideos, plainWords } from './failures.js';
@@ -266,7 +267,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   };
   /** What a person at a form is shown when a video is turned away, and what a program is sent. */
   const retryHeader = (res: Response, refusal: Refusal) => { if (refusal.code === 'SERVER_BUSY') res.set('Retry-After', String(refusal.retryAfterSeconds)); };
-  const refusalPage = (res: Response, refusal: Refusal) => { retryHeader(res, refusal); return res.status(refusal.status).type('html').send(renderMessagePage(refusal.code === 'SERVER_BUSY' ? 'The server is full' : 'This video is too long', refusal.message, { href: '/test-upload', text: 'Back to the upload page' })); };
+  const refusalPage = (res: Response, refusal: Refusal) => { retryHeader(res, refusal); return res.status(refusal.status).type('html').send(renderMessagePage(refusal.code === 'SERVER_BUSY' ? 'The server is full' : 'This video is too long', refusal.message, { href: '/upload', text: 'Back to the upload page' })); };
   const refusalJson = (res: Response, refusal: Refusal) => { retryHeader(res, refusal); return res.status(refusal.status).json({ error: { code: refusal.code, message: refusal.message } }); };
   /**
    * Whether a video of the size a request says it has fits on the disk (with what is kept for the work on it). Nothing when it fits, when the request does not say its size, or when the disk cannot
@@ -291,7 +292,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
       answer(res, refusal);
     } catch (error) { next(error); }
   };
-  const roomPage = (res: Response, refusal: NoRoom) => res.status(refusal.status).type('html').send(renderMessagePage(refusal.status === 503 ? 'No room for this video right now' : 'This video is too big for this server', refusal.message, { href: '/test-upload', text: 'Back to the upload page' }));
+  const roomPage = (res: Response, refusal: NoRoom) => res.status(refusal.status).type('html').send(renderMessagePage(refusal.status === 503 ? 'No room for this video right now' : 'This video is too big for this server', refusal.message, { href: '/upload', text: 'Back to the upload page' }));
   const roomJson = (res: Response, refusal: NoRoom) => res.status(refusal.status).json({ error: { code: refusal.code, message: refusal.message } });
   /** How busy the server is, and what it turns away, for the upload page and for programs. */
   const serverNow = async (): Promise<ServerNow & { places: number }> => {
@@ -326,7 +327,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
     retryMs: overrides.toolchainRetryMs,
   });
   /** The page for a job that does not exist (any more): where clips are deleted after a time, it says so, because that is the likeliest reason. */
-  const notFoundPage = () => renderMessagePage('Not found', `No job exists for this id.${config.CLIP_RETENTION_DAYS ? ` ${keptFor(config.CLIP_RETENTION_DAYS)}` : ''}`, { href: '/test-upload', text: 'Upload a video' });
+  const notFoundPage = () => renderMessagePage('Not found', `No job exists for this id.${config.CLIP_RETENTION_DAYS ? ` ${keptFor(config.CLIP_RETENTION_DAYS)}` : ''}`, { href: '/upload', text: 'Upload a video' });
   const app = express();
   // On Render the first proxy in front of the server is Render's own: believe it about the visitor's address and about https.
   if (config.RENDER_EXTERNAL_URL) app.set('trust proxy', 1);
@@ -351,16 +352,20 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   });
   app.use(express.json({ limit: '32kb' }));
 
-  // The bare address is what people open first and it has no page of its own, so it leads to the upload page instead of an error.
-  app.get('/', (_req, res) => res.redirect(302, '/test-upload'));
+  // The pages about the service: what it does, what is kept, and the rules of use. The bare address is what people open first.
+  const siteInfo = { maxUploadMb, retentionDays: config.CLIP_RETENTION_DAYS || undefined, transcriptDays: config.TRANSCRIPT_CACHE_DAYS, hostedSpeech: config.TRANSCRIPTION_ENGINE === 'openai_compatible', codeRequired: accessGate.enabled };
+  app.get('/', (_req, res) => res.type('html').send(renderHomePage(siteInfo)));
+  app.get('/privacy', (_req, res) => res.type('html').send(renderPrivacyPage(siteInfo)));
+  app.get('/terms', (_req, res) => res.type('html').send(renderTermsPage(siteInfo)));
 
-  app.get('/test-upload', async (_req, res) => {
+  // `/test-upload` is the address the upload page had first: it keeps working for whoever saved it.
+  app.get(['/upload', '/test-upload'], async (_req, res) => {
     // How busy the server is (and what it turns away) is told before a person picks a video; best effort, the page is the same without it.
     const now = await serverNow().catch((error: unknown) => { logger.warn({ err: error }, 'Could not work out how busy the server is'); return undefined; });
     res.type('html').send(renderUploadPage({ ...(now ? { now } : {}), maxUploadMb, defaultClipCount: config.CLIP_MAX_CANDIDATES, retentionDays: config.CLIP_RETENTION_DAYS || undefined, defaultClipSeconds: { min: config.HIGHLIGHT_MIN_DURATION_SECONDS, max: config.HIGHLIGHT_MAX_DURATION_SECONDS }, clipSize: { width: config.CLIP_VERTICAL_WIDTH, height: config.CLIP_VERTICAL_HEIGHT }, faceFraming: framer !== undefined }));
   });
 
-  app.post('/test-upload', roomGuard(roomPage), (req, res, next) => {
+  app.post(['/upload', '/test-upload'], roomGuard(roomPage), (req, res, next) => {
     upload.single('video')(req, res, async (error?: unknown) => {
       if (error) {
         // What is wrong with the upload is told in words meant for a person; anything else (the disk, say) is the server's business and stays in the log.

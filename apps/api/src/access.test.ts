@@ -75,7 +75,7 @@ test('one cookie is found among several, and look-alikes are not mistaken for it
 
 test('after the code is given a person goes on to a place on this server, and never to another site or back to the login page', () => {
   for (const place of ['/jobs/0b7a1a8e-1a2b-4c3d-8e9f-0123456789ab', '/test-upload', '/test-upload?x=1#top', '/api/jobs/abc', '/loginx', '/']) assert.equal(safeNextPath(place), place, place);
-  const fallback = '/test-upload';
+  const fallback = '/upload';
   for (const bad of ['https://evil.example', 'http://evil.example/x', '//evil.example', '/\\evil.example', '/\t/evil.example', '/\n/evil.example', '/\r/evil.example', '/a\u0000b', 'javascript:alert(1)', 'evil.example', '', ' /x', '/login', '/login?next=/x', '/login/', '/logout', '/logout#x', `/${'a'.repeat(300)}`, undefined, null, 7, ['/a', '/b'], { 0: '/a' }]) assert.equal(safeNextPath(bad), fallback, JSON.stringify(bad)?.slice(0, 40));
   assert.equal(safeNextPath('', '/elsewhere'), '/elsewhere', 'the fallback can be chosen');
   assert.equal(safeNextPath(`/${'a'.repeat(299)}`).length, 300, 'the longest allowed');

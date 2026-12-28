@@ -3,7 +3,7 @@ import { ACCESS_COOKIE_MAX_AGE_SECONDS, ACCESS_COOKIE_NAME, safeNextPath, type A
 import { renderLoginPage, renderMessagePage } from './pages.js';
 
 /** What stays open when a code is required: the health check (Render's own and the keep-awake request use it) and the way in. */
-const OPEN_PATHS = new Set(['/api/health', '/login', '/logout']);
+const OPEN_PATHS = new Set(['/api/health', '/login', '/logout', '/privacy', '/terms']);
 
 export interface AccessHttpOptions {
   gate: AccessGate;
@@ -15,7 +15,7 @@ export interface AccessHttpOptions {
   logger: { warn: (fields: object, message: string) => void };
 }
 
-/** Puts the access code in front of everything except the health check, and adds the login and logout pages. Does nothing when no code is set. */
+/** Puts the access code in front of everything except the health check and the pages about privacy and the rules, and adds the login and logout pages. Does nothing when no code is set. */
 export function installAccessGate(app: Express, options: AccessHttpOptions): void {
   const { gate, limiter } = options;
   const client = (req: Request) => req.ip ?? 'unknown';
@@ -43,7 +43,7 @@ export function installAccessGate(app: Express, options: AccessHttpOptions): voi
 
   app.get('/logout', (req, res) => {
     setCookie(res, '', 0, options.secureCookie(req));
-    res.redirect(302, gate.enabled ? '/login' : '/test-upload');
+    res.redirect(302, gate.enabled ? '/login' : '/');
   });
 
   if (!gate.enabled) return;

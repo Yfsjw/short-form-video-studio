@@ -54,7 +54,7 @@ const STYLE = `
   a{color:var(--accent)}
 `;
 
-function shell(title: string, body: string, options: { refreshSeconds?: number } = {}): string {
+export function shell(title: string, body: string, options: { refreshSeconds?: number } = {}): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -151,7 +151,7 @@ export function renderUploadPage(info: UploadPageInfo): string {
 <p class="lead">Choose a video (MP4, MOV, MKV, WebM, AVI or M4V) of up to ${info.maxUploadMb} MB.</p>
 <p class="lead">It is turned into short clips with captions (vertical, unless you choose another shape under Options). The next page shows your clips as soon as they are ready.</p>
 ${info.now ? serverNowCard(info.now, info.maxUploadMb) : ''}
-<form class="card" action="/test-upload" method="post" enctype="multipart/form-data">
+<form class="card" action="/upload" method="post" enctype="multipart/form-data">
   <label class="field"><span class="label">Video</span><input name="video" type="file" accept="video/*" required></label>
   <details>
     <summary>Options</summary>
@@ -226,7 +226,7 @@ export function deletedOn(updatedAt: string, days: number): string | undefined {
   return Number.isFinite(finished) ? new Date(finished + days * 86_400_000).toISOString().slice(0, 10) : undefined;
 }
 
-export function renderMessagePage(title: string, message: string, link: { href: string; text: string } = { href: '/test-upload', text: 'Try again' }): string {
+export function renderMessagePage(title: string, message: string, link: { href: string; text: string } = { href: '/upload', text: 'Try again' }): string {
   return shell(title, `<h1>${escapeHtml(title)}</h1><div class="card error">${escapeHtml(message)}</div><p><a href="${escapeHtml(link.href)}">${escapeHtml(link.text)}</a></p>`);
 }
 
@@ -293,7 +293,7 @@ ${status}
 ${clipSection}
 ${timings && finished ? `<details class="card"><summary>Where the time went</summary><table>${timings}</table></details>` : ''}
 ${keeping}
-<p><a href="/test-upload">Upload another video</a></p>${over ? `
+<p><a href="/upload">Upload another video</a></p>${over ? `
 <p><a class="btn danger" href="/jobs/${escapeHtml(job.id)}/delete">${finished ? 'Delete this video and its clips' : 'Delete this job'}</a></p>` : ''}${stillWorking && !stopping ? `
 <p><a class="btn danger" href="/jobs/${escapeHtml(job.id)}/stop">Stop this video</a></p>` : ''}
 <p class="id">Job ${escapeHtml(job.id)}</p>`, { refreshSeconds: stillWorking ? 5 : undefined });
@@ -326,7 +326,7 @@ export function renderDeletedPage(): string {
   return shell('Deleted', `
 <h1>Deleted</h1>
 <div class="card">The clips, the transcript and the record of the job were deleted.</div>
-<p><a href="/test-upload">Upload another video</a></p>`);
+<p><a href="/upload">Upload another video</a></p>`);
 }
 
 /** The page where the access code is typed (see access.ts). `next` is where the person goes afterwards; it has been checked by safeNextPath. */

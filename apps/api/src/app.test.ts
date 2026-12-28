@@ -259,12 +259,13 @@ test('with REQUIRE_DURABLE_STORAGE the server refuses to start without R2 settin
   });
 });
 
-test('the bare address leads to the upload page instead of an error, and addresses that do not exist are still refused', async () => {
+test('the bare address is the home page, which leads to the upload page, and addresses that do not exist are still refused', async () => {
   const schema = schemaName('root'); const server = await start({ schema });
   try {
     const bare = await fetch(`${server.base}/`, { redirect: 'manual' });
-    assert.equal(bare.status, 302);
-    assert.equal(bare.headers.get('location'), '/test-upload');
+    assert.equal(bare.status, 200);
+    assert.match(await bare.text(), /href="\/upload">Upload a video<\/a>/);
+    for (const path of ['/upload', '/test-upload', '/privacy', '/terms']) assert.equal((await fetch(`${server.base}${path}`)).status, 200, path);
     const followed = await fetch(`${server.base}/`);
     assert.equal(followed.status, 200);
     assert.match(await followed.text(), /Upload a video/);
@@ -723,7 +724,7 @@ test('typing the right code opens the door for a month, a wrong one does not, th
     const hostile = await (await fetch(`${server.base}/login?next=${encodeURIComponent('/x"><script>alert(1)</script>')}`)).text();
     assert.doesNotMatch(hostile, /<script>alert/);
     assert.match(hostile, /value="\/x&quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;"/, 'what comes with the address is escaped');
-    assert.match(await (await fetch(`${server.base}/login?next=${encodeURIComponent('https://evil.example')}`)).text(), /name="next" value="\/test-upload"/, 'another site is never a destination');
+    assert.match(await (await fetch(`${server.base}/login?next=${encodeURIComponent('https://evil.example')}`)).text(), /name="next" value="\/upload"/, 'another site is never a destination');
 
     const wrong = await login(server.base, { code: 'not-the-code-1', next: '/jobs/abc' });
     assert.equal(wrong.status, 401);
@@ -737,12 +738,12 @@ test('typing the right code opens the door for a month, a wrong one does not, th
     assert.match(setCookie, /^studio_access=v1\.[A-Za-z0-9_-]{43}; Path=\/; Max-Age=2592000; HttpOnly; SameSite=Lax$/, 'a month, not readable by scripts, not sent along with other sites\' requests; no Secure flag on plain http');
     assert.ok(!setCookie.includes(ACCESS_CODE), 'the cookie does not hold the code');
     const elsewhere = await login(server.base, { code: ACCESS_CODE, next: '//evil.example/x' });
-    assert.equal(elsewhere.headers.get('location'), '/test-upload');
+    assert.equal(elsewhere.headers.get('location'), '/upload');
 
     const cookie = cookieOf(right);
     assert.equal((await fetch(`${server.base}/test-upload`, manual({ cookie }))).status, 200);
-    assert.equal((await fetch(`${server.base}/`, manual({ cookie }))).status, 302);
-    assert.equal((await fetch(`${server.base}/`, manual({ cookie }))).headers.get('location'), '/test-upload', 'past the door the bare address leads to the upload page again');
+    assert.equal((await fetch(`${server.base}/`, manual({ cookie }))).status, 200, 'past the door the bare address shows the home page');
+    for (const open of ['/privacy', '/terms']) assert.equal((await fetch(`${server.base}${open}`, manual())).status, 200, `${open} needs no code`);
     const known = await fetch(`${server.base}/api/jobs/${randomUUID()}`, { headers: { cookie } });
     assert.equal(known.status, 404, 'past the door a missing job is just missing');
     assert.equal(((await known.json()) as { error: { code: string } }).error.code, 'JOB_NOT_FOUND');
@@ -1912,7 +1913,7 @@ test('a video that cannot be listened to in the time allowed is turned away at o
     const page = await upload(server.base, '/test-upload', long);
     assert.equal(page.status, 422); assert.match(page.headers.get('content-type') ?? '', /html/);
     const html = await page.text();
-    assert.match(html, /<h1>This video is too long<\/h1>/); assert.match(html, /listening to it would take about 1 h 20 min/); assert.match(html, /href="\/test-upload"/);
+    assert.match(html, /<h1>This video is too long<\/h1>/); assert.match(html, /listening to it would take about 1 h 20 min/); assert.match(html, /href="\/upload"/);
     assert.deepEqual(await readdir(server.dirs.UPLOAD_DIR), uploadsBefore, 'the videos that were turned away are not kept');
     assert.equal(await countJobs(raw), 1, 'and no job was made for them');
 

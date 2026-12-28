@@ -162,7 +162,7 @@ test('the page shown after deleting says so and leads on, with nothing about the
   const page = renderDeletedPage();
   assert.match(page, /<h1>Deleted<\/h1>/);
   assert.match(page, /were deleted/);
-  assert.match(page, /<a href="\/test-upload">Upload another video<\/a>/);
+  assert.match(page, /<a href="\/upload">Upload another video<\/a>/);
   assert.doesNotMatch(page, /<script|job-1|talk\.mp4/);
 });
 
@@ -212,7 +212,7 @@ test('a video that the person stopped says so in words of its own: not "failed",
   assert.match(page, /You stopped this video before it was finished\. Nothing from it was kept\./, 'the words stored with the job are shown');
   assert.doesNotMatch(page, /<meta http-equiv="refresh"|<progress/, 'there is nothing left to wait for');
   assert.match(page, /<a class="btn danger" href="\/jobs\/job-1\/delete">Delete this job<\/a>/);
-  assert.match(page, /<a href="\/test-upload">Upload another video<\/a>/);
+  assert.match(page, /<a href="\/upload">Upload another video<\/a>/);
   const failed = renderJobPage(job({ status: 'failed', stage: 'failed', errorMessage: 'No speech was found.' }), []);
   assert.match(failed, /<h1>This video could not be processed<\/h1>/, 'a video that failed is shown as before');
   assert.match(failed, /class="card error"/);
