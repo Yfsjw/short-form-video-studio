@@ -141,3 +141,13 @@ test('CLIP_RETENTION_DAYS keeps clips until a person deletes them by default, ac
   assert.equal(loadConfig({ CLIP_RETENTION_DAYS: '3650' }).CLIP_RETENTION_DAYS, 3650);
   for (const bad of ['-1', '3651', '1.5', 'week', 'forever']) assert.throws(() => loadConfig({ CLIP_RETENTION_DAYS: bad }), Error, `${bad} days`);
 });
+
+test('an upload is let go after 2 minutes of silence by default, and the disk keeps 256 MiB for the sound and the clips; both are refused when they make no sense', () => {
+  const config = loadConfig({});
+  assert.equal(config.UPLOAD_IDLE_TIMEOUT_MS, 120_000);
+  assert.equal(config.DISK_RESERVE_BYTES, 268_435_456);
+  assert.equal(loadConfig({ UPLOAD_IDLE_TIMEOUT_MS: '100' }).UPLOAD_IDLE_TIMEOUT_MS, 100);
+  assert.equal(loadConfig({ DISK_RESERVE_BYTES: '0' }).DISK_RESERVE_BYTES, 0);
+  for (const bad of ['99', '0', '-5', '1.5', 'soon']) assert.throws(() => loadConfig({ UPLOAD_IDLE_TIMEOUT_MS: bad }), Error, `${bad} ms of silence`);
+  for (const bad of ['-1', '1.5', 'some']) assert.throws(() => loadConfig({ DISK_RESERVE_BYTES: bad }), Error, `${bad} bytes kept`);
+});

@@ -346,3 +346,16 @@ test('what the forecast says of its source is escaped', () => {
   assert.doesNotMatch(html, /<script>alert/);
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
+
+test('the upload page tells how big a video can be right now only when the disk allows less than the limit it names, and says so plainly when it allows none', () => {
+  const MIB = 1_048_576;
+  const page = (videoBytes?: number) => renderUploadPage({ ...uploadInfo, now: { running: 0, waiting: 0, startsInSeconds: 0, basis: BASIS, ...(videoBytes === undefined ? {} : { room: { videoBytes } }) } });
+  assert.match(page(120 * MIB), /<div style="margin-top:8px">There is room for a video of up to about 120 MB right now: the disk of this server is shared with the videos it is working on\.<\/div>/);
+  assert.match(page(500 * MIB - 1), /up to about 499 MB right now/, 'one byte less than the limit it names is still less');
+  assert.doesNotMatch(page(500 * MIB), /room for a video/, 'as much as the limit it names tells nothing new');
+  assert.doesNotMatch(page(900 * MIB), /room for a video/);
+  assert.doesNotMatch(page(undefined), /room for a video/);
+  assert.match(page(0), /There is no room for a video right now: the disk of this server is in use by the videos it is working on\./);
+  assert.match(page(MIB - 1), /There is no room for a video right now/);
+  assert.match(page(MIB), /up to about 1 MB right now/);
+});

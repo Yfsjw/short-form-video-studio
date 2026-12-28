@@ -186,12 +186,14 @@ refusing to start without R2 when `REQUIRE_DURABLE_STORAGE` is on; the keep-awak
 upload arrives and not otherwise; a server that still opens, and still resumes other jobs, when R2 has stopped answering during
 start-up; the real AWS SDK giving up on a server that accepts a connection and never answers (with the short limits the tests
 use and with the 6 s-and-over route production uses); the database cutting a connection in the middle of a transaction.
+`large-files.test.ts` sends a big video (192 MiB by default, any size with `LARGE_FILE_MB`) through the real R2 client to an S3 server of its own that
+speaks the way the real client does, and through the whole application, and measures by how much the process grows (see [Big videos](#big-videos)).
 CI runs the whole suite on every push and pull request.
 The face-following tests run the real detector and the real FFmpeg on videos made from one test photograph
 (`apps/api/test-assets`, with where it comes from).
 What the tests do **not** cover: the real R2 service (checked by the startup self-test instead), real whisper.cpp output (the
 start-up sample reads it on the live host and says in the log whether it came out right),
-large (hundreds of MB) videos on a 512 MB instance, whether Render really counts the keep-awake request as traffic, and face
+large (hundreds of MB) videos on a 512 MB instance (the memory of the process was measured only on a development machine, see [Big videos](#big-videos)), whether Render really counts the keep-awake request as traffic, and face
 following on recordings of real people.
 
 ## Configuration
@@ -212,6 +214,8 @@ All configuration comes from environment variables; see [`.env.example`](.env.ex
 | `RENDER_EXTERNAL_URL` | Set by Render itself to the service's public address; not something to configure by hand. A missing or malformed value just disables the keep-awake request. |
 | `UPLOAD_DIR`, `TEMP_DIR`, `OUTPUT_DIR` | Local scratch directories (uploads, per-job audio/whisper output, rendered clips). |
 | `MAX_UPLOAD_BYTES` | Largest accepted upload (default 2 GiB). The upload page states the limit. |
+| `UPLOAD_IDLE_TIMEOUT_MS` | How long an upload may go quiet (no byte arriving) before the connection is closed and what had come is thrown away (default 120000, at least 100). A limit on silence, not on duration: a slow upload that keeps arriving is never cut off. See [Big videos](#big-videos). |
+| `DISK_RESERVE_BYTES` | Room on the disk kept free for what is made from a video (its sound, its clips) and for the work on the other videos (default 268435456, 256 MiB). A video is taken only if it fits on the disk with this much to spare. See [Big videos](#big-videos). |
 | `FFMPEG_PATH`, `FFPROBE_PATH` | Binary locations when not on `PATH`. |
 | `WHISPER_CPP_PATH`, `WHISPER_MODEL_PATH`, `TRANSCRIPTION_LANGUAGE`, `TRANSCRIPTION_TIMEOUT_MS` | whisper.cpp command, model, language code (default `en`) and time limit. |
 | `WHISPER_THREADS` | How many threads whisper.cpp is started with (`-t`; 0–64). `0`, the default, is automatic: on a machine that may use only a share of its processors (a container, such as Render's instances) as many as that share allows, rounded to a whole number, at least 1 and at most 4; on a machine with no such limit the choice is left to whisper.cpp. See [Threads on a small machine](#threads-on-a-small-machine). |
@@ -772,6 +776,26 @@ is told too long, not too short, and the time drops once the transcript is reuse
 is, no start time is told. The limit on waiting videos is checked when a video arrives and the job is made a moment later, so videos that arrive at the very same moment can pass it by a
 few. The estimate of a waiting video uses the length seen when it was accepted. One real video has been seen on the live service so far, not enough to say how good the figures are there: how fast whisper.cpp really goes
 on a long video there, and how long the highlights make the clips on average, will show once it has finished a few.
+
+### Big videos
+
+A video is limited by its size, not by the clock. Three things decide whether one is taken:
+
+- **Going quiet, not taking long.** An upload may take as long as it needs: the one limit on the whole is 100 minutes (the longest Render documents for an HTTP response; the limit used to be 20 minutes, which cuts a video of about 750 MB on a 5 Mbit/s connection). What lets go of an upload that has died (a phone out of range) is a limit on silence: when no byte has arrived for `UPLOAD_IDLE_TIMEOUT_MS` (default 2 minutes) the connection is closed and what had come is thrown away. Every byte that arrives starts the time again, and once the whole video is there the server may take as long as it needs to answer.
+- **Room on the disk.** A video is first kept on the disk the uploads go to, and its sound and clips are made there too. Before a byte of the video is read, the size it announces (`Content-Length`) is compared with what is free on that disk less `DISK_RESERVE_BYTES` (default 256 MiB). A video that does not fit now but would on an empty disk (the disk is in use by other videos) gets `503` `NOT_ENOUGH_ROOM` with `Retry-After: 300`; one that never could gets `413` `FILE_TOO_LARGE`; nothing of it is kept, and the words say how big a video can be. The upload page says how big a video can be right now when that is less than the limit it names, `GET /api/queue` has `roomBytes`, and the start-up log tells what the disk has ("The disk the uploads go to has … free of …"). A disk that cannot be asked about turns nothing away, and a body that does not announce its size cannot be judged beforehand (`MAX_UPLOAD_BYTES` still stands for it).
+- **Memory.** Nothing on the way of a video holds it in memory: it is written to the disk as it arrives, and goes to R2 and comes back as streams.
+
+**What was shown** (`apps/api/src/large-files.test.ts`, 10 December 2026, on a development machine with 2 cores and 8 GiB of memory and its own disk; the store was a server of the test's own that speaks the way the real R2 client does, including the checksum the client sends after the data, and speech recognition was fixed text, so listening is not in these times):
+
+| What | Size | Time | By how much the process grew |
+| --- | --- | --- | --- |
+| The real R2 client sends a file to the store and reads it back (the same bytes, checked with SHA-256) | 2000 MiB | 9.1 s up, 5.5 s back | at most 33 MiB, and 17 MiB |
+| A video (a real one followed by padding) uploaded to the application: kept in the store, clips made | 2000 MiB | answered after 6.6 s, clips made after 16.3 s | at most 2 MiB while it came in, 7 MiB until the clips were made |
+| A real video (1280×720 frames, 21.7 minutes, with sound) the same way | 1901 MiB | answered after 7.6 s, clip made after 26.2 s | at most 2 MiB, and 16 MiB |
+
+A video of exactly `MAX_UPLOAD_BYTES` is taken, and one byte more is refused with nothing left behind. CI runs the same tests at 192 MiB, which is enough to fail a program that holds a video in memory (a version that did was tried: it failed).
+
+**Not proven.** Whether Render's front door lets an upload of hundreds of MB, or of a GB, through (its documentation names no limit on a request body; one report of a refusal at about 2000 MB, in 2025, was found; only a real big upload to the live service will tell); how big the disk of the free instance is (the start-up log line above will say); the real R2 service at this size; a phone that locks its screen halfway; and how much memory whisper.cpp needs for long audio (about 100 kB for each second of sound by the arithmetic of its source, on top of the model; not measured). Turning a big upload away before it is read also means that a browser that is still sending may show the words only after it has finished sending, or show a broken connection: the line on the upload page is the first place a person is told.
 
 ### The access code (optional)
 

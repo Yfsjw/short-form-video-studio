@@ -1,4 +1,5 @@
 import { longestWords } from './admission.js';
+import { roomLineWords } from './disk.js';
 import type { GeneratedClip, VideoJob } from './domain.js';
 import { roughly } from './estimate.js';
 import type { Forecast } from './forecast.js';
@@ -100,12 +101,14 @@ export interface ServerNow {
   full?: { message: string };
   /** The longest video that works right now, and the limit that is behind it, in words ("1 hour"). Nothing when no video is turned away for its length. */
   longestVideo?: { seconds: number; limit: string };
+  /** The most a video can be right now, given what is free on the disk of the server. Nothing when that cannot be told. */
+  room?: { videoBytes: number };
 }
 
 const videos = (count: number) => `${count} video${count === 1 ? '' : 's'}`;
 const MARGIN_NOTE = 'It can be off by a good margin.';
 
-function serverNowCard(now: ServerNow): string {
+function serverNowCard(now: ServerNow, maxUploadMb: number): string {
   const lines: string[] = [];
   const timed = now.startsInSeconds !== undefined && now.startsInSeconds > 0;
   if (now.full) lines.push(now.full.message);
@@ -117,6 +120,8 @@ function serverNowCard(now: ServerNow): string {
     lines.push(`${doing}${now.startsInSeconds === undefined ? '' : now.startsInSeconds === 0 ? ' A video uploaded now starts at once.' : ` A video uploaded now should start in ${roughly(now.startsInSeconds)}.`}`);
   }
   if (now.longestVideo) lines.push(`${longestWords(now.longestVideo.seconds)} A longer video is turned away at once: listening to it would take more than the ${now.longestVideo.limit} this server allows.`);
+  // What the disk has is told only when it is less than the limit the page names: otherwise it changes nothing for the person.
+  if (now.room && now.room.videoBytes < maxUploadMb * 1_048_576) lines.push(roomLineWords(now.room.videoBytes));
   const note = (timed || now.longestVideo) && now.basis ? `<div class="muted" style="margin-top:8px">An estimate based on ${escapeHtml(now.basis)}. ${MARGIN_NOTE}</div>` : '';
   return `<div class="card${now.full ? ' error' : ''}"><div class="stage">Right now</div>${lines.map((line, index) => `<div${index ? ' style="margin-top:8px"' : ''}>${escapeHtml(line)}</div>`).join('')}${note}</div>`;
 }
@@ -145,7 +150,7 @@ export function renderUploadPage(info: UploadPageInfo): string {
 <h1>Upload a video</h1>
 <p class="lead">Choose a video (MP4, MOV, MKV, WebM, AVI or M4V) of up to ${info.maxUploadMb} MB.</p>
 <p class="lead">It is turned into short clips with captions (vertical, unless you choose another shape under Options). The next page shows your clips as soon as they are ready.</p>
-${info.now ? serverNowCard(info.now) : ''}
+${info.now ? serverNowCard(info.now, info.maxUploadMb) : ''}
 <form class="card" action="/test-upload" method="post" enctype="multipart/form-data">
   <label class="field"><span class="label">Video</span><input name="video" type="file" accept="video/*" required></label>
   <details>

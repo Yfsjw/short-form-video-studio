@@ -3,7 +3,7 @@ import test, { after } from 'node:test';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { Pool } from 'pg';
 import { createApp, type AppOverrides } from './app.js';
 import { loadConfig } from './config.js';
+import { readDiskSpace, type DiskSpace } from './disk.js';
 import { StudioDatabase } from './database.js';
 import type { ClipFramer } from './face-track.js';
 import { SAYS_HLG, probeToneMapping } from './hdr.js';
@@ -81,7 +82,9 @@ async function start(options: { schema: string; storage?: DurableStorage; transc
     ...options.env,
   });
   const storage = options.storage ?? new MemoryStorage();
-  const studio = await createApp(config, { storage, transcriber: options.realSpeechEngine ? undefined : options.transcriber ?? talk, databaseSchema: options.schema, keepAwakeIntervalMs: options.keepAwakeIntervalMs, bootRecoveryWaitMs: options.bootRecoveryWaitMs, framer: options.framer, ...options.extra });
+  const studio = await createApp(config, { storage, transcriber: options.realSpeechEngine ? undefined : options.transcriber ?? talk, databaseSchema: options.schema, keepAwakeIntervalMs: options.keepAwakeIntervalMs, bootRecoveryWaitMs: options.bootRecoveryWaitMs, framer: options.framer,
+    // The disk of the machine the tests run on is not asked unless a test wants it: what it says (how much room there is) would show in the answers that tell how busy the server is.
+    diskSpace: async () => undefined, ...options.extra });
   const server = createServer(studio.app).listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
   let stopped = false;
@@ -2245,4 +2248,155 @@ test('a video from a YouTube address is looked at like an upload: its length is 
     release();
     await eventually('both videos to be done', () => server.studio.pipeline.activeJobCount, (count) => count === 0);
   } finally { release(); await server.stop(); await dropSchema(schema); await new Promise<void>((resolve) => cobalt.close(() => resolve())); }
+});
+
+// ---- Big uploads: room on the disk, and an upload that goes quiet ----------------------------------------------------------------------------
+
+const MEBIBYTE_ = 1024 * 1024;
+const roomOn = (freeMiB: number, totalMiB = 10_240) => async (): Promise<DiskSpace> => ({ freeBytes: freeMiB * MEBIBYTE_, totalBytes: totalMiB * MEBIBYTE_ });
+/** Writes a multipart upload by hand, so that it can come in pieces and stop in the middle. */
+async function handUpload(server: RunningServer, route: string, video: Buffer) {
+  const boundary = `----hand${randomUUID()}`;
+  const payload = Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="match.mp4"\r\nContent-Type: video/mp4\r\n\r\n`), video, Buffer.from(`\r\n--${boundary}--\r\n`)]);
+  const url = new URL(server.base);
+  const socket = net.connect(Number(url.port), url.hostname);
+  let text = ''; let closedAt: number | undefined;
+  socket.on('data', (chunk) => { text += chunk.toString('latin1'); }); socket.on('close', () => { closedAt = Date.now(); }); socket.on('error', () => undefined);
+  await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
+  socket.write(`POST ${route} HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nContent-Length: ${payload.length}\r\n\r\n`);
+  return {
+    payload, socket,
+    text: () => text, closedAt: () => closedAt,
+    status: () => Number(/^HTTP\/1\.1 (\d{3})/.exec(text)?.[1] ?? 0),
+    /** Sends the body in `pieces` pieces, `gapMs` apart, stopping after `stopAfter` of them when that is given. */
+    async send(pieces: number, gapMs: number, stopAfter?: number) {
+      const size = Math.ceil(payload.length / pieces);
+      for (let index = 0, offset = 0; offset < payload.length && closedAt === undefined; index += 1, offset += size) {
+        if (stopAfter !== undefined && index >= stopAfter) return;
+        socket.write(payload.subarray(offset, offset + size)); await sleep(gapMs);
+      }
+    },
+  };
+}
+
+test('a video that says it is bigger than the disk has room for is turned away before a byte of it is read: waiting helps (503), a video that never fits gets 413, one that fits is taken', needsFfmpeg, async () => {
+  const schema = schemaName('room'); let space: () => Promise<DiskSpace | undefined> = roomOn(4);   // 4 MiB free, 1 MiB of it kept for the sound and the clips: a video of up to 3 MiB
+  const server = await start({ schema, env: { DISK_RESERVE_BYTES: String(MEBIBYTE_) }, extra: { diskSpace: () => space() } });
+  try {
+    const big = await paddedVideo(4);
+    const api = await upload(server.base, '/api/jobs', big);
+    assert.equal(api.status, 503); assert.equal(api.headers.get('retry-after'), '300');
+    const refusal = await api.json() as { error: { code: string; message: string } };
+    assert.equal(refusal.error.code, 'NOT_ENOUGH_ROOM'); assert.match(refusal.error.message, /room for about 3 MB right now/);
+    const page = await upload(server.base, '/test-upload', big);
+    assert.equal(page.status, 503); assert.equal(page.headers.get('retry-after'), '300');
+    const html = await page.text(); assert.match(html, /No room for this video right now/); assert.match(html, /room for about 3 MB right now/); assert.match(html, /Back to the upload page/);
+    assert.deepEqual(await readdir(server.dirs.UPLOAD_DIR), [], 'not a byte of it was kept');
+    assert.equal(server.studio.pipeline.activeJobCount, 0);
+
+    space = roomOn(4, 8);   // a disk of 8 MiB, of which a video may take 7: a video of 12 MiB never fits
+    const huge = await upload(server.base, '/api/jobs', await paddedVideo(12));
+    assert.equal(huge.status, 413); assert.equal(huge.headers.get('retry-after'), null);
+    const never = await huge.json() as { error: { code: string; message: string } };
+    assert.equal(never.error.code, 'FILE_TOO_LARGE'); assert.match(never.error.message, /the most it has room for is about 7 MB/);
+    const hugePage = await upload(server.base, '/test-upload', await paddedVideo(12));
+    assert.equal(hugePage.status, 413); assert.match(await hugePage.text(), /This video is too big for this server/);
+    assert.deepEqual(await readdir(server.dirs.UPLOAD_DIR), []);
+
+    // A video that fits is taken (and a disk that cannot be asked about turns nothing away).
+    for (const answer of [roomOn(64), async () => undefined]) {
+      space = answer;
+      const taken = await upload(server.base, '/api/jobs', big); assert.equal(taken.status, 202);
+      const { job } = await taken.json() as { job: { id: string } };
+      assert.equal((await waitForJob(server.base, job.id)).job.status, 'completed');
+    }
+
+    // A body that does not say how big it is (sent in pieces, without Content-Length) cannot be judged beforehand; the limit of the upload still stands.
+    space = roomOn(1);
+    const boundary = `----chunked${randomUUID()}`; const url = new URL(server.base);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({ host: url.hostname, port: Number(url.port), path: '/api/jobs', method: 'POST', headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, 'transfer-encoding': 'chunked' } }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+      req.on('error', reject);
+      req.write(`--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="match.mp4"\r\nContent-Type: video/mp4\r\n\r\n`); req.write(big); req.end(`\r\n--${boundary}--\r\n`);
+    });
+    assert.equal(status, 202);
+    await eventually('the video to be done', () => server.studio.pipeline.activeJobCount, (count) => count === 0);
+  } finally { await server.stop(); await dropSchema(schema); }
+});
+
+test('the upload page and /api/queue tell how much room the disk has, the page only when it is less than the limit it names', needsFfmpeg, async () => {
+  const schema = schemaName('roompage'); let space: () => Promise<DiskSpace | undefined> = roomOn(356);   // the default 256 MiB are kept: 100 MiB for a video
+  const server = await start({ schema, extra: { diskSpace: () => space() } });
+  const queue = async () => await (await fetch(`${server.base}/api/queue`)).json() as { roomBytes?: number };
+  const page = async () => await (await fetch(`${server.base}/test-upload`)).text();
+  try {
+    assert.match(await page(), /There is room for a video of up to about 100 MB right now/);
+    assert.equal((await queue()).roomBytes, 100 * MEBIBYTE_);
+    space = roomOn(50 * 1024);   // 50 GiB: more than the 2048 MB the page names, so nothing is said about it
+    assert.doesNotMatch(await page(), /room for a video/);
+    assert.equal((await queue()).roomBytes, 50 * 1024 * MEBIBYTE_ - 256 * MEBIBYTE_);
+    space = roomOn(100 / 1024);   // less than what is kept free: no room at all
+    assert.match(await page(), /There is no room for a video right now/);
+    assert.equal((await queue()).roomBytes, 0);
+    space = async () => undefined;   // a disk that cannot be asked about: nothing is said, nothing is turned away
+    assert.doesNotMatch(await page(), /room for a video/); assert.doesNotMatch(await page(), /no room for a video/);
+    assert.equal('roomBytes' in await queue(), false);
+  } finally { await server.stop(); await dropSchema(schema); }
+});
+
+test('the start-up log tells what room the disk has, and says so when it cannot be found out', needsFfmpeg, async () => {
+  const lines: string[] = [];
+  const logging = { logLevel: 'info', logDestination: { write: (line: string) => { lines.push(line); } } };
+  const known = await start({ schema: schemaName('roomlog1'), extra: { ...logging, diskSpace: roomOn(300, 1024) } });
+  await known.stop();
+  const told = lines.map((line) => JSON.parse(line) as { msg?: string; diskFreeBytes?: number; diskTotalBytes?: number; diskReserveBytes?: number }).find((entry) => entry.msg?.startsWith('The disk the uploads go to'));
+  assert.ok(told, 'the disk must be told at the start');
+  assert.match(told.msg ?? '', /has 300 MiB free of 1024 MiB; a video is taken only if it fits with 256 MiB to spare/);
+  assert.deepEqual([told.diskFreeBytes, told.diskTotalBytes, told.diskReserveBytes], [300 * MEBIBYTE_, 1024 * MEBIBYTE_, 256 * MEBIBYTE_]);
+  lines.length = 0;
+  const unknown = await start({ schema: schemaName('roomlog2'), extra: { ...logging, diskSpace: async () => undefined } });
+  await unknown.stop();
+  assert.ok(lines.some((line) => /could not be found out, so a video is not checked against it/.test(line)));
+  assert.ok(!lines.some((line) => /The disk the uploads go to has/.test(line)));
+});
+
+test('an upload that stops arriving is let go of and what had come is thrown away; one that is slow but keeps arriving is taken, however long it takes in all', needsFfmpeg, async () => {
+  const schema = schemaName('stall'); const lines: string[] = [];
+  const server = await start({ schema, env: { UPLOAD_IDLE_TIMEOUT_MS: '500' }, extra: { logLevel: 'info', logDestination: { write: (line: string) => { lines.push(line); } } } });
+  try {
+    const video = await paddedVideo(1);
+    // Half of a video comes and then nothing: the connection is closed (a phone that went out of range), and the half is not kept.
+    const stalled = await handUpload(server, '/api/jobs', video);
+    await stalled.send(4, 20, 2);
+    await eventually('the server to let go of the upload', () => stalled.closedAt() !== undefined, (closed) => closed, 5_000);
+    await eventually('what had come to be thrown away', () => readdir(server.dirs.UPLOAD_DIR), (files) => files.length === 0, 5_000);
+    assert.equal(server.studio.pipeline.activeJobCount, 0);
+    assert.ok(lines.some((line) => /stopped sending its body, so the connection was closed/.test(line)), 'and the log says what happened');
+
+    // The same video in sixteen pieces with 100 ms between them takes more than a second and a half in all, three times the time a stall would be given: it is taken.
+    const slow = await handUpload(server, '/api/jobs', video);
+    const startedAt = Date.now();
+    await slow.send(16, 100);
+    assert.ok(Date.now() - startedAt >= 3 * 500, 'it must take far longer than the idle time in all');
+    await eventually('the answer', () => slow.status(), (status) => status !== 0, 10_000);
+    assert.equal(slow.status(), 202);
+    const { job } = JSON.parse(slow.text().slice(slow.text().indexOf('{'))) as { job: { id: string } };
+    assert.equal((await waitForJob(server.base, job.id)).job.status, 'completed');
+    slow.socket.destroy();
+  } finally { await server.stop(); await dropSchema(schema); }
+});
+
+test('the real disk is asked, not only a stand-in: a video that says it is bigger than any disk is turned away at once, before a byte of it is sent', async () => {
+  const schema = schemaName('realdisk'); const server = await start({ schema, extra: { diskSpace: readDiskSpace } });
+  try {
+    const socket = net.connect(Number(new URL(server.base).port), '127.0.0.1'); let text = '';
+    socket.on('data', (chunk) => { text += chunk.toString('latin1'); }); socket.on('error', () => undefined);
+    await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
+    // The headers of an upload of nearly a petabyte; no body follows.
+    socket.write('POST /api/jobs HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 999999999999999\r\n\r\n');
+    await eventually('the answer', () => text, (seen) => seen.includes('FILE_TOO_LARGE'), 5_000);
+    assert.match(text, /^HTTP\/1\.1 413 /);
+    assert.deepEqual(await readdir(server.dirs.UPLOAD_DIR), []);
+    socket.destroy();
+  } finally { await server.stop(); await dropSchema(schema); }
 });

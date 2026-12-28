@@ -15,6 +15,11 @@ const schema = z.object({
   DATABASE_URL: z.string().default('postgresql://postgres:localtest@localhost:5432/studio_local_test'),
   UPLOAD_DIR: z.string().default('./uploads'),
   MAX_UPLOAD_BYTES: z.coerce.number().int().positive().default(2_147_483_648),
+  // An upload that stops arriving (a phone out of range, a connection that died) is let go of after this many milliseconds of silence, and what had come of it is thrown away.
+  // It is a limit on silence, not on duration: an upload that is slow but keeps arriving is never cut off, however long it takes (see http-limits.ts).
+  UPLOAD_IDLE_TIMEOUT_MS: z.coerce.number().int().min(100).default(120_000),
+  // Room on the disk that is kept free for what is made from a video (its sound, its clips) and for the work on the other videos: a video is taken only if it fits with this much to spare.
+  DISK_RESERVE_BYTES: z.coerce.number().int().min(0).default(268_435_456),
   FFMPEG_PATH: z.string().default('ffmpeg'),
   FFPROBE_PATH: z.string().default('ffprobe'),
   TEMP_DIR: z.string().default('./tmp'),

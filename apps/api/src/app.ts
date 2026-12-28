@@ -3,7 +3,7 @@ import { accessSync, constants, mkdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import cors from 'cors';
-import express, { type NextFunction, type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import multer from 'multer';
 import { pinoHttp } from 'pino-http';
 import pino from 'pino';
@@ -29,6 +29,8 @@ import { KeepAwake } from './keepawake.js';
 import { FailedAttemptLimiter, createAccessGate } from './access.js';
 import { installAccessGate } from './access-http.js';
 import { parseJobOptions } from './options.js';
+import { declaredSize, describeDisk, readDiskSpace, roomFor, roomWords, type DiskSpace } from './disk.js';
+import { stallGuard } from './http-limits.js';
 import { escapeHtml, keptFor, renderDeleteConfirmPage, renderDeletedPage, renderJobPage, renderMessagePage, renderStopConfirmPage, renderUploadPage, type ServerNow } from './pages.js';
 import { JobEraser, RetentionSweeper, type RetentionOptions } from './retention.js';
 import { PlainFailure, onlyVideos, plainWords } from './failures.js';
@@ -89,9 +91,14 @@ export interface AppOverrides {
   retention?: Partial<Omit<RetentionOptions, 'days'>>;
   /** How fast this server works, as the estimates and the early refusals see it (a stand-in for tests; production passes nothing and it is learned from the finished videos and the start-up check, see speeds.ts). */
   speeds?: () => Promise<KnownSpeeds>;
+  /** How much room the disk the uploads go to has (a stand-in for tests; production passes nothing and the operating system is asked, see disk.ts). */
+  diskSpace?: (directory: string) => Promise<DiskSpace | undefined>;
 }
 
 const DEFAULT_BOOT_RECOVERY_WAIT_MS = 30_000;
+
+/** A video that is turned away before it is read because it does not fit on the disk: waiting helps (503) or nothing does (413). */
+interface NoRoom { status: 503 | 413; code: 'NOT_ENOUGH_ROOM' | 'FILE_TOO_LARGE'; message: string; retryAfterSeconds?: number }
 
 /** What a person is told, and with which status and code, when a job was not deleted (a job that was deleted needs no words). */
 const notDeleted = {
@@ -201,6 +208,11 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   clearTimeout(giveUpWaiting);
   if (!checkFinishedInTime) logger.warn(`The check for interrupted jobs is still running after ${Math.round(bootWaitMs / 1000)} s (most likely the storage service is slow or not answering). The server starts now and the check carries on in the background.`);
 
+  // How much room the disk the uploads go to has: asked when a video is about to arrive (and told once at the start), so that a video that cannot fit is turned away before it fills the disk.
+  const readSpace = () => (overrides.diskSpace ?? readDiskSpace)(config.UPLOAD_DIR);
+  const spaceAtStart = await readSpace().catch(() => undefined);
+  if (spaceAtStart) logger.info({ diskFreeBytes: spaceAtStart.freeBytes, diskTotalBytes: spaceAtStart.totalBytes, diskReserveBytes: config.DISK_RESERVE_BYTES }, describeDisk(spaceAtStart, config.DISK_RESERVE_BYTES));
+  else logger.warn('How much room the disk the uploads go to has could not be found out, so a video is not checked against it before it is read');
   const maxUploadMb = Math.round(config.MAX_UPLOAD_BYTES / 1024 / 1024);
   const storage = multer.diskStorage({ destination: config.UPLOAD_DIR, filename: (_req, file, cb) => cb(null, `${randomUUID()}${extname(file.originalname).toLowerCase()}`) });
   const upload = multer({ storage, limits: { fileSize: config.MAX_UPLOAD_BYTES, files: 1 }, fileFilter: (_req, file, cb) => {
@@ -256,9 +268,34 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   const retryHeader = (res: Response, refusal: Refusal) => { if (refusal.code === 'SERVER_BUSY') res.set('Retry-After', String(refusal.retryAfterSeconds)); };
   const refusalPage = (res: Response, refusal: Refusal) => { retryHeader(res, refusal); return res.status(refusal.status).type('html').send(renderMessagePage(refusal.code === 'SERVER_BUSY' ? 'The server is full' : 'This video is too long', refusal.message, { href: '/test-upload', text: 'Back to the upload page' })); };
   const refusalJson = (res: Response, refusal: Refusal) => { retryHeader(res, refusal); return res.status(refusal.status).json({ error: { code: refusal.code, message: refusal.message } }); };
+  /**
+   * Whether a video of the size a request says it has fits on the disk (with what is kept for the work on it). Nothing when it fits, when the request does not say its size, or when the disk cannot
+   * be asked about. It is asked before a byte of the video is read, so that a video that cannot fit does not fill the disk before it is turned away.
+   */
+  const refuseIfNoRoom = async (req: Request): Promise<NoRoom | undefined> => {
+    const size = declaredSize(req.headers['content-length']);
+    if (size === undefined) return undefined;
+    const space = await readSpace().catch(() => undefined);
+    if (!space) return undefined;
+    const room = roomFor(size, space, config.DISK_RESERVE_BYTES);
+    if (room.fits) return undefined;
+    const message = roomWords(room, size);
+    return room.ever ? { status: 503, code: 'NOT_ENOUGH_ROOM', message, retryAfterSeconds: 300 } : { status: 413, code: 'FILE_TOO_LARGE', message };
+  };
+  const roomGuard = (answer: (res: Response, refusal: NoRoom) => unknown): RequestHandler => async (req, res, next) => {
+    try {
+      const refusal = await refuseIfNoRoom(req);
+      if (!refusal) return next();
+      req.log.info({ code: refusal.code, bytes: declaredSize(req.headers['content-length']) }, 'An upload was turned away before it was read: it does not fit on the disk');
+      if (refusal.retryAfterSeconds !== undefined) res.set('Retry-After', String(refusal.retryAfterSeconds));
+      answer(res, refusal);
+    } catch (error) { next(error); }
+  };
+  const roomPage = (res: Response, refusal: NoRoom) => res.status(refusal.status).type('html').send(renderMessagePage(refusal.status === 503 ? 'No room for this video right now' : 'This video is too big for this server', refusal.message, { href: '/test-upload', text: 'Back to the upload page' }));
+  const roomJson = (res: Response, refusal: NoRoom) => res.status(refusal.status).json({ error: { code: refusal.code, message: refusal.message } });
   /** How busy the server is, and what it turns away, for the upload page and for programs. */
   const serverNow = async (): Promise<ServerNow & { places: number }> => {
-    const load = await loadOf(forecastSources); const full = await refuseIfFullNow();
+    const load = await loadOf(forecastSources); const full = await refuseIfFullNow(); const space = await readSpace().catch(() => undefined);
     const limit = admissionRules.listeningLimitSeconds; const known = limit === undefined ? undefined : await knownSpeeds();
     const longest = limit === undefined || !known ? undefined : longestListenable(known.speeds, limit);
     // The longest video that works rests on the same learned speeds as the times do, so what they rest on is told whenever either is.
@@ -267,6 +304,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
       running: load.running, waiting: load.waiting, places: load.places,
       ...(load.newVideoStartsInSeconds !== undefined ? { startsInSeconds: load.newVideoStartsInSeconds } : {}), ...(basis ? { basis } : {}),
       ...(full ? { full: { message: full.message } } : {}), ...(limit !== undefined && longest !== undefined ? { longestVideo: { seconds: longest, limit: limitWords(limit) } } : {}),
+      ...(space ? { room: { videoBytes: Math.max(0, space.freeBytes - config.DISK_RESERVE_BYTES) } } : {}),
     };
   };
   /** What the API says of the time of a video: the forecast, with whole seconds. */
@@ -301,6 +339,8 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
     res.once('close', () => { requestsInFlight -= 1; });
     next();
   });
+  // An upload that stops arriving is let go of after UPLOAD_IDLE_TIMEOUT_MS of silence (one that is slow but keeps arriving never is: see http-limits.ts).
+  app.use(stallGuard(config.UPLOAD_IDLE_TIMEOUT_MS, (req) => req.log.info({ idleSeconds: config.UPLOAD_IDLE_TIMEOUT_MS / 1000 }, 'A request stopped sending its body, so the connection was closed and what had come of it is thrown away')));
   // The access code (when one is set) comes before everything else, so that nothing is read or stored for someone who has not given it.
   installAccessGate(app, {
     gate: accessGate,
@@ -320,7 +360,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
     res.type('html').send(renderUploadPage({ ...(now ? { now } : {}), maxUploadMb, defaultClipCount: config.CLIP_MAX_CANDIDATES, retentionDays: config.CLIP_RETENTION_DAYS || undefined, defaultClipSeconds: { min: config.HIGHLIGHT_MIN_DURATION_SECONDS, max: config.HIGHLIGHT_MAX_DURATION_SECONDS }, clipSize: { width: config.CLIP_VERTICAL_WIDTH, height: config.CLIP_VERTICAL_HEIGHT }, faceFraming: framer !== undefined }));
   });
 
-  app.post('/test-upload', (req, res, next) => {
+  app.post('/test-upload', roomGuard(roomPage), (req, res, next) => {
     upload.single('video')(req, res, async (error?: unknown) => {
       if (error) {
         // What is wrong with the upload is told in words meant for a person; anything else (the disk, say) is the server's business and stays in the log.
@@ -374,7 +414,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
     } catch (error) { next(error); }
   });
 
-  app.post('/api/jobs', upload.single('video'), async (req, res, next) => {
+  app.post('/api/jobs', roomGuard(roomJson), upload.single('video'), async (req, res, next) => {
     try {
       if (!req.file) return res.status(400).json({ error: { code: 'VIDEO_REQUIRED', message: 'Attach one video file using the “video” field.' } });
       const options = parseJobOptions(req.body);
@@ -397,7 +437,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
   // How busy the server is and what it turns away: for programs (the upload page says the same in words). Times are estimates; they are left out when they cannot be told.
   app.get('/api/queue', async (_req, res) => {
     const now = await serverNow();
-    res.json({ running: now.running, waiting: now.waiting, places: now.places, queueLimit: admissionRules.queueLimit ?? null, full: now.full !== undefined, ...(now.startsInSeconds !== undefined ? { newVideoStartsInSeconds: Math.round(now.startsInSeconds) } : {}), ...(now.basis ? { basis: now.basis } : {}), ...(now.longestVideo ? { longestVideoSeconds: Math.round(now.longestVideo.seconds) } : {}) });
+    res.json({ running: now.running, waiting: now.waiting, places: now.places, queueLimit: admissionRules.queueLimit ?? null, full: now.full !== undefined, ...(now.startsInSeconds !== undefined ? { newVideoStartsInSeconds: Math.round(now.startsInSeconds) } : {}), ...(now.basis ? { basis: now.basis } : {}), ...(now.longestVideo ? { longestVideoSeconds: Math.round(now.longestVideo.seconds) } : {}), ...(now.room ? { roomBytes: now.room.videoBytes } : {}) });
   });
   // Human-friendly counterpart to the JSON route above: a progress bar while the job runs, and the clips playable on the page
   // (with a big download button each) once it is over. No JavaScript at all -- auto-refresh is a plain <meta> tag, so there is
