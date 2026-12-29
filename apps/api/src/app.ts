@@ -150,7 +150,7 @@ export async function createApp(config: AppConfig, overrides: AppOverrides = {})
     if (support.works) logger.info({ toneMapping: support }, `HDR video: its colours are converted to those of an ordinary picture (${support.detail})`);
     else logger.warn({ toneMapping: support }, `HDR video: this FFmpeg cannot convert its colours (${support.detail}). Clips from HDR video are made as ordinary 8-bit pictures that play everywhere, but their colours look flat`);
   }
-  const transcriber = overrides.transcriber ?? createTranscriptionEngine(config, whisperThreads);
+  const transcriber = overrides.transcriber ?? createTranscriptionEngine(config, whisperThreads, logger);
   const highlightOptions: HighlightOptions = { minDurationSeconds: config.HIGHLIGHT_MIN_DURATION_SECONDS, maxDurationSeconds: config.HIGHLIGHT_MAX_DURATION_SECONDS, maxCandidates: config.HIGHLIGHT_MAX_CANDIDATES, overlapThreshold: config.HIGHLIGHT_OVERLAP_THRESHOLD, weights: { density: config.HIGHLIGHT_WEIGHT_DENSITY, emphasis: config.HIGHLIGHT_WEIGHT_EMPHASIS, question: config.HIGHLIGHT_WEIGHT_QUESTION, number: config.HIGHLIGHT_WEIGHT_NUMBER, contrast: config.HIGHLIGHT_WEIGHT_CONTRAST, hook: config.HIGHLIGHT_WEIGHT_HOOK, completeness: config.HIGHLIGHT_WEIGHT_COMPLETENESS, standalone: config.HIGHLIGHT_WEIGHT_STANDALONE, continuity: config.HIGHLIGHT_WEIGHT_CONTINUITY, length: config.HIGHLIGHT_WEIGHT_LENGTH } };
   const framer: ClipFramer | undefined = overrides.framer === undefined
     ? (config.FACE_FRAMING_ENABLED ? new FaceClipFramer({ ffmpegPath: config.FFMPEG_PATH, outputAspect: config.CLIP_VERTICAL_WIDTH / config.CLIP_VERTICAL_HEIGHT, threads: clipThreads }) : undefined)

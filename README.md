@@ -519,6 +519,10 @@ environment settings, never in the repository. `TRANSCRIPTION_LANGUAGE=auto` let
 value is passed as the language code, which is also how languages other than English become possible (whisper.cpp with the
 English-only model cannot do them).
 
+**When the service fails** (its free allowance is used up, it is down, the key is wrong) and whisper.cpp is installed on the
+machine, as it is after the normal build, whisper.cpp does the listening instead: the video is slower, not lost. The log says so
+with the reason, and that transcript is not kept for reuse. The 1-hour time limit of whisper.cpp applies then.
+
 What the engine does: the audio is cut into pieces of about `TRANSCRIPTION_CHUNK_SECONDS`, each cut in the middle of the longest
 pause close to where the piece should end (so no word is cut in half); each piece is compressed to mono AAC at 48 kbit/s (about
 21 MB per hour, far below the 25 MB that services accept per request); up to `TRANSCRIPTION_API_CONCURRENCY` pieces are sent at a

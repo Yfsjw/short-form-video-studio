@@ -1,3 +1,4 @@
+import { wasMadeByStandIn } from './fallback-transcription.js';
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -544,7 +545,7 @@ export class VideoPipeline {
     }
     await this.enterStage(jobId, 'transcribing');
     const segments = await this.transcriber.transcribe(audioPath, workDir, (fraction) => this.reportProgress(jobId, stageProgress('transcribing', fraction)), signal);
-    if (engineKey && fingerprint && segments.length) {
+    if (engineKey && fingerprint && segments.length && !wasMadeByStandIn(segments)) {
       try {
         await this.db.storeCachedTranscript(fingerprint, engineKey, segments);
         await this.db.pruneTranscriptCache(new Date(Date.now() - days * 86_400_000).toISOString());

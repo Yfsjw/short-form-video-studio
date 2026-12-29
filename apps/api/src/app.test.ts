@@ -22,6 +22,7 @@ import { onlyVideos, plainWords } from './failures.js';
 import { describeBasis, type KnownSpeeds } from './speeds.js';
 import type { ToolchainReport } from './toolchain.js';
 import type { TranscriptionEngine } from './transcription.js';
+import { FallbackTranscriber } from './fallback-transcription.js';
 
 // These tests run the real application end to end: real HTTP requests, a real Postgres database,
 // real ffmpeg/ffprobe, real multipart uploads. Only the three things that need the outside world
@@ -2473,5 +2474,19 @@ test('the minutes of a video that failed without a clip come back, once, also wh
     const id = await failOne();
     assert.equal((await fetch(`${server.base}/api/jobs/${id}`, { method: 'DELETE' })).status, 204);
     assert.equal(await minutesLeft(server.base, code), 5);
+  } finally { await server.stop(); await dropSchema(schema); }
+});
+
+test('a transcript made by the stand-in engine is not kept under the hosted engine’s name', needsFfmpeg, async () => {
+  const schema = schemaName('standin'); let calls = 0;
+  const hosted: TranscriptionEngine = { cacheKey: 'hosted|test', transcribe: async () => { throw new Error('HTTP 429'); } };
+  const local: TranscriptionEngine = { transcribe: async (...args) => { calls += 1; return talk.transcribe(...args); } };
+  const server = await start({ schema, transcriber: new FallbackTranscriber(hosted, local, () => true, { warn: () => undefined }) });
+  try {
+    for (let run = 1; run <= 2; run += 1) {
+      assert.equal((await uploadAndFinish(server)).job.status, 'completed');
+      await untilSettled(server);
+      assert.equal(calls, run, 'the same sound is listened to again, not taken from the cache');
+    }
   } finally { await server.stop(); await dropSchema(schema); }
 });
